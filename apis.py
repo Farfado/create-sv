@@ -171,6 +171,41 @@ def instalar_esenciales(motor: str, version_mc: str, carpeta_sv: Path, on_log=No
     else:
         emit(f"[!] El instalador automático de esenciales no aplica para '{motor}'.")
 
+
+def instalar_crossplay(motor: str, carpeta_sv: Path, on_log=None) -> bool:
+    """Instala GeyserMC y Floodgate en servidores Paper para permitir crossplay Java + Bedrock."""
+    emit = on_log if on_log else print
+    if motor != "paper":
+        emit(f"[!] El crossplay automático solo está disponible para Paper (motor actual: '{motor}').")
+        return False
+
+    plugins_dir = carpeta_sv / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    headers = {"User-Agent": "mc-server-creator/1.0.0"}
+    descargas = [
+        (
+            "Geyser-Spigot.jar",
+            "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot",
+        ),
+        (
+            "floodgate-spigot.jar",
+            "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot",
+        ),
+    ]
+
+    ok = True
+    for nombre_jar, url in descargas:
+        try:
+            emit(f"[+] Descargando {nombre_jar}...")
+            descargar_archivo(url, plugins_dir / nombre_jar, headers=headers)
+            emit(f"[✓] {nombre_jar} instalado en plugins/.")
+        except Exception as e:
+            emit(f"[X] Error descargando {nombre_jar}: {e}")
+            ok = False
+
+    return ok
+
+
 def obtener_versiones_minecraft() -> list[str]:
     """Devuelve todas las versiones estables (release) de Minecraft desde Mojang."""
     manifest_url = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"

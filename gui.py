@@ -12,6 +12,7 @@ from apis import (
     descargar_paper,
     descargar_vanilla,
     descargar_fabric,
+    instalar_crossplay,
     instalar_esenciales,
     obtener_versiones_minecraft,
 )
@@ -250,14 +251,19 @@ class MCServerGUI(ctk.CTk):
             form, text="Instalar mods/plugins esenciales (Lithium, ViaVersion...)", variable=self.var_esenciales
         ).grid(row=6, column=0, columnspan=2, sticky="w", padx=15, pady=6)
 
+        self.var_crossplay = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            form, text="Habilitar Crossplay (Bedrock + Java con Geyser/Floodgate)", variable=self.var_crossplay
+        ).grid(row=7, column=0, columnspan=2, sticky="w", padx=15, pady=6)
+
         self.btn_crear = ctk.CTkButton(form, text="Crear Servidor", width=220, height=38, command=self._iniciar_creacion)
-        self.btn_crear.grid(row=7, column=0, columnspan=2, pady=14)
+        self.btn_crear.grid(row=8, column=0, columnspan=2, pady=12)
 
         self.progress = ctk.CTkProgressBar(f, width=540)
         self.progress.set(0)
         self.progress.pack(pady=(4, 6))
 
-        self.log_box = ctk.CTkTextbox(f, width=540, height=110)
+        self.log_box = ctk.CTkTextbox(f, width=540, height=90)
         self.log_box.pack(pady=(0, 8))
         self.log("Listo para crear servidores.")
 
@@ -300,6 +306,7 @@ class MCServerGUI(ctk.CTk):
                 self.var_playit.get(),
                 self.var_premium.get(),
                 self.var_esenciales.get(),
+                self.var_crossplay.get(),
             ),
             daemon=True,
         ).start()
@@ -307,7 +314,9 @@ class MCServerGUI(ctk.CTk):
     def _actualizar_progreso(self, valor: float):
         self._safe_after(lambda v=valor: self.progress.set(v))
 
-    def _crear_servidor_worker(self, nombre, version, motor, ram, usar_playit, premium, esenciales):
+    def _crear_servidor_worker(
+        self, nombre, version, motor, ram, usar_playit, premium, esenciales, usar_crossplay=False
+    ):
         def log_safe(msg: str):
             self._safe_after(lambda m=msg: self.log(m))
 
@@ -334,6 +343,14 @@ class MCServerGUI(ctk.CTk):
             if esenciales and motor in ("fabric", "paper"):
                 log_safe("[+] Descargando mods/plugins esenciales desde Modrinth...")
                 instalar_esenciales(motor, version, carpeta_sv, on_log=log_safe)
+
+            crossplay_activo = bool(usar_crossplay and motor == "paper")
+            if usar_crossplay:
+                if motor == "paper":
+                    log_safe("[+] Instalando Crossplay (GeyserMC + Floodgate)...")
+                    instalar_crossplay("paper", carpeta_sv, on_log=log_safe)
+                else:
+                    log_safe("[!] Crossplay automático omitido: solo está disponible para el motor Paper.")
 
             (carpeta_sv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
             online_mode = "true" if premium else "false"
@@ -385,12 +402,19 @@ class MCServerGUI(ctk.CTk):
                 "motor": motor,
                 "ram": ram,
                 "playit": usar_playit,
+                "crossplay": crossplay_activo,
             }
             (carpeta_sv / "server_info.json").write_text(
                 json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8"
             )
 
             log_safe(f"[✓] ¡Servidor '{nombre}' listo!")
+            if crossplay_activo:
+                log_safe(
+                    "[!] Crossplay (Bedrock): creá un túnel UDP en playit.gg (puerto 19132) "
+                    "apuntando a 127.0.0.1:19132. Tras el primer arranque, verificá "
+                    "'auth-type: floodgate' en plugins/Geyser-Spigot/config.yml si hace falta."
+                )
             self._safe_after(self._refrescar_lista)
         except Exception as e:
             self._actualizar_progreso(0.0)
@@ -637,6 +661,7 @@ class MCServerGUI(ctk.CTk):
             "motor": "?",
             "ram": "?",
             "online_mode": "?",
+            "crossplay": False,
             "mods": [],
             "plugins": [],
         }
@@ -649,6 +674,7 @@ class MCServerGUI(ctk.CTk):
                 info["version"] = datos.get("version", "?")
                 info["motor"] = datos.get("motor", "?")
                 info["ram"] = datos.get("ram", "?")
+                info["crossplay"] = bool(datos.get("crossplay", False))
             except Exception:
                 pass
 
@@ -684,6 +710,9 @@ class MCServerGUI(ctk.CTk):
         if plugins_dir.exists():
             info["plugins"] = sorted(p.name for p in plugins_dir.glob("*.jar"))
 
+        if not info["crossplay"] and "Geyser-Spigot.jar" in info["plugins"]:
+            info["crossplay"] = True
+
         return info
 
     def _actualizar_info_sv(self):
@@ -700,6 +729,8 @@ class MCServerGUI(ctk.CTk):
             f"RAM: {info['ram']}",
             f"Modo: {info['online_mode']}",
         ]
+        if info["crossplay"]:
+            partes.append("Crossplay: Sí")
         if info["mods"]:
             partes.append(f"Mods: {len(info['mods'])}")
         elif info["plugins"]:

@@ -5,8 +5,8 @@ import threading
 from pathlib import Path
 
 # Patrones estándar de logs de Minecraft (Vanilla, Paper, Fabric)
-REGEX_JOIN = re.compile(r"INFO\]: (\w+) joined the game")
-REGEX_LEFT = re.compile(r"INFO\]: (\w+) left the game")
+REGEX_JOIN = re.compile(r"INFO\]: ([\.\w]+) joined the game")
+REGEX_LEFT = re.compile(r"INFO\]: ([\.\w]+) left the game")
 
 
 def leer_comando_java_desde_bat(carpeta_sv: Path) -> list[str] | None:
