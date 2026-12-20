@@ -1,20 +1,38 @@
+import os
 from pathlib import Path
 import requests
 
 
-def descargar_archivo(url: str, destino: Path):
-    """Descarga un archivo desde una URL y lo guarda en destino."""
+def descargar_archivo(url: str, destino: Path, on_progress=None):
+    """Descarga un archivo reportando el progreso (0.0 a 1.0) si se pasa on_progress."""
     print(f"\n[↓] Descargando desde: {url}")
-    with requests.get(url, stream=True, timeout=60) as r:
-        r.raise_for_status()
-        with open(destino, "wb") as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
+    tmp_path = destino.with_suffix(".tmp")
+    try:
+        with requests.get(url, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("content-length", 0))
+            descargado = 0
+
+            with open(tmp_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+                        descargado += len(chunk)
+                        if on_progress and total > 0:
+                            on_progress(descargado / total)
+
+        os.replace(tmp_path, destino)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    if on_progress:
+        on_progress(1.0)
     print(f"[✓] Guardado en: {destino}")
 
 
-def descargar_paper(version: str, destino: Path):
+def descargar_paper(version: str, destino: Path, on_progress=None):
     """Busca el último build de PaperMC para la versión indicada y lo descarga."""
     base_url = f"https://api.papermc.io/v2/projects/paper/versions/{version}"
     res = requests.get(base_url, timeout=30)
@@ -28,19 +46,23 @@ def descargar_paper(version: str, destino: Path):
 
     ultimo_build = builds[-1]
     build_url = f"{base_url}/builds/{ultimo_build}"
-    build_data = requests.get(build_url, timeout=30).json()
+    build_res = requests.get(build_url, timeout=30)
+    build_res.raise_for_status()
+    build_data = build_res.json()
     nombre_jar = build_data["downloads"]["application"]["name"]
 
     download_url = f"{build_url}/downloads/{nombre_jar}"
-    descargar_archivo(download_url, destino)
+    descargar_archivo(download_url, destino, on_progress=on_progress)
 
 
-def descargar_vanilla(version: str, destino: Path):
+def descargar_vanilla(version: str, destino: Path, on_progress=None):
     """Busca la versión en el manifiesto oficial de Mojang y descarga server.jar."""
     manifest_url = (
         "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
     )
-    manifest = requests.get(manifest_url, timeout=30).json()
+    manifest_res = requests.get(manifest_url, timeout=30)
+    manifest_res.raise_for_status()
+    manifest = manifest_res.json()
 
     version_info = next(
         (v for v in manifest["versions"] if v["id"] == version), None
@@ -48,27 +70,112 @@ def descargar_vanilla(version: str, destino: Path):
     if not version_info:
         raise ValueError(f"Mojang no tiene la versión {version} en el manifiesto.")
 
-    version_data = requests.get(version_info["url"], timeout=30).json()
+    version_res = requests.get(version_info["url"], timeout=30)
+    version_res.raise_for_status()
+    version_data = version_res.json()
     server_url = version_data["downloads"]["server"]["url"]
-    descargar_archivo(server_url, destino)
+    descargar_archivo(server_url, destino, on_progress=on_progress)
 
 
-def descargar_fabric(version: str, destino: Path):
+def descargar_fabric(version: str, destino: Path, on_progress=None):
     """Obtiene el último loader e installer de Fabric y descarga el server.jar ejecutable."""
-    loaders = requests.get(
+    loaders_res = requests.get(
         f"https://meta.fabricmc.net/v2/versions/loader/{version}", timeout=30
-    ).json()
+    )
+    loaders_res.raise_for_status()
+    loaders = loaders_res.json()
     if not loaders:
         raise ValueError(f"Fabric no tiene soporte para la versión {version}.")
     loader_version = loaders[0]["loader"]["version"]
 
-    installers = requests.get(
+    installers_res = requests.get(
         "https://meta.fabricmc.net/v2/versions/installer", timeout=30
-    ).json()
+    )
+    installers_res.raise_for_status()
+    installers = installers_res.json()
     installer_version = installers[0]["version"]
 
     download_url = (
         f"https://meta.fabricmc.net/v2/versions/loader/"
         f"{version}/{loader_version}/{installer_version}/server/jar"
     )
-    descargar_archivo(download_url, destino)
+    descargar_archivo(download_url, destino, on_progress=on_progress)
+
+def descargar_desde_modrinth(
+    slug: str, version_mc: str, loader: str, carpeta_destino: Path, on_log=None
+) -> bool:
+    """
+    Descarga la última versión compatible de un mod o plugin desde Modrinth.
+    loader: 'fabric', 'paper', 'spigot', 'forge', etc.
+    """
+    emit = on_log if on_log else print
+    url = f"https://api.modrinth.com/v2/project/{slug}/version"
+    params = {
+        "game_versions": f'["{version_mc}"]',
+        "loaders": f'["{loader}"]',
+    }
+    try:
+        res = requests.get(
+            url, params=params, timeout=20, headers={"User-Agent": "mc-server-creator/1.0"}
+        )
+        if res.status_code != 200:
+            emit(f"[!] No se pudo consultar '{slug}' en Modrinth.")
+            return False
+
+        versiones = res.json()
+        if not versiones:
+            emit(f"[!] '{slug}' no tiene versión compatible para {loader} {version_mc}.")
+            return False
+
+        archivo = versiones[0]["files"][0]
+        download_url = archivo["url"]
+        nombre_archivo = archivo["filename"]
+
+        carpeta_destino.mkdir(parents=True, exist_ok=True)
+        destino = carpeta_destino / nombre_archivo
+        descargar_archivo(download_url, destino)
+        return True
+    except Exception as e:
+        emit(f"[X] Error descargando '{slug}': {e}")
+        return False
+
+
+def instalar_esenciales(motor: str, version_mc: str, carpeta_sv: Path, on_log=None):
+    """Instala automáticamente mods de optimización (Fabric) o plugins útiles (Paper)."""
+    emit = on_log if on_log else print
+    if motor == "fabric":
+        destino = carpeta_sv / "mods"
+        mods_esenciales = [
+            "fabric-api",   # Requerido por casi todos los mods de Fabric
+            "lithium",      # Optimización general del servidor
+            "phosphor",     # Optimización de iluminación (1.16 - 1.19)
+            "ferrite-core", # Reduce uso de memoria RAM
+        ]
+        emit("[+] Instalando mods de optimización para Fabric...")
+        for mod in mods_esenciales:
+            descargar_desde_modrinth(mod, version_mc, "fabric", destino, on_log=on_log)
+
+    elif motor == "paper":
+        destino = carpeta_sv / "plugins"
+        plugins_esenciales = [
+            "viaversion",   # Permite entrar con versiones más nuevas de MC
+            "viabackwards", # Permite entrar con versiones más viejas
+        ]
+        emit("[+] Instalando plugins esenciales para PaperMC...")
+        for plugin in plugins_esenciales:
+            descargar_desde_modrinth(plugin, version_mc, "paper", destino, on_log=on_log)
+
+    else:
+        emit(f"[!] El instalador automático de esenciales no aplica para '{motor}'.")
+
+def obtener_versiones_minecraft() -> list[str]:
+    """Devuelve todas las versiones estables (release) de Minecraft desde Mojang."""
+    manifest_url = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
+    try:
+        res = requests.get(manifest_url, timeout=10)
+        res.raise_for_status()
+        data = res.json()
+        return [v["id"] for v in data["versions"] if v["type"] == "release"]
+    except Exception:
+        # Lista de respaldo por si no hay internet al abrir la app
+        return ["1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.17.1", "1.16.5"]
