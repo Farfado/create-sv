@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -260,6 +261,20 @@ class MCServerGUI(ctk.CTk):
         self.log_box.pack(pady=(0, 8))
         self.log("Listo para crear servidores.")
 
+    def _validar_nombre_sv(self, nombre: str) -> bool:
+        reservados = (
+            {"CON", "PRN", "AUX", "NUL"}
+            | {f"COM{i}" for i in range(1, 10)}
+            | {f"LPT{i}" for i in range(1, 10)}
+        )
+        return bool(
+            nombre
+            and not re.search(r'[<>:"/\\|?*\x00-\x1f]', nombre)
+            and ".." not in nombre
+            and not nombre.endswith((".", " "))
+            and nombre.rstrip(" .").upper() not in reservados
+        )
+
     def _iniciar_creacion(self):
         nombre = self.entry_nombre.get().strip()
         version = self.version_elegida.get().strip()
@@ -267,17 +282,7 @@ class MCServerGUI(ctk.CTk):
             messagebox.showwarning("Faltan datos", "Completá el nombre y esperá a que cargue la versión.")
             return
 
-        reservados = (
-            {"CON", "PRN", "AUX", "NUL"}
-            | {f"COM{i}" for i in range(1, 10)}
-            | {f"LPT{i}" for i in range(1, 10)}
-        )
-        if (
-            re.search(r'[<>:"/\\|?*\x00-\x1f]', nombre)
-            or ".." in nombre
-            or nombre.endswith((".", " "))
-            or nombre.rstrip(" .").upper() in reservados
-        ):
+        if not self._validar_nombre_sv(nombre):
             messagebox.showwarning(
                 "Nombre inválido",
                 "El nombre contiene caracteres inválidos para Windows o '..'.",
@@ -468,6 +473,16 @@ class MCServerGUI(ctk.CTk):
             command=self._abrir_carpeta_sv,
         ).pack(side="right", padx=4, pady=5)
 
+        ctk.CTkButton(
+            self.barra_info,
+            text="Editar",
+            width=75,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="gray35",
+            command=self._abrir_editar_sv,
+        ).pack(side="right", padx=4, pady=5)
+
         # Cuerpo en 2 columnas
         cuerpo = ctk.CTkFrame(f, fg_color="transparent")
         cuerpo.pack(fill="both", expand=True, padx=8, pady=(0, 6))
@@ -562,8 +577,8 @@ class MCServerGUI(ctk.CTk):
         self.consola_box.delete("1.0", "end")
         self.consola_box.configure(state="disabled")
 
-    def _refrescar_lista(self):
-        previo = self.combo_servers.get()
+    def _refrescar_lista(self, seleccionar: str | None = None):
+        objetivo = seleccionar if seleccionar is not None else self.combo_servers.get()
         carpeta = Path("servers")
         if not carpeta.exists():
             self.combo_servers.configure(values=["(ninguno)"])
@@ -573,7 +588,7 @@ class MCServerGUI(ctk.CTk):
         svs = [d.name for d in sorted(carpeta.iterdir()) if d.is_dir() and (d / "iniciar.bat").exists()]
         if svs:
             self.combo_servers.configure(values=svs)
-            self.combo_servers.set(previo if previo in svs else svs[0])
+            self.combo_servers.set(objetivo if objetivo in svs else svs[0])
         else:
             self.combo_servers.configure(values=["(ninguno)"])
             self.combo_servers.set("(ninguno)")
@@ -756,6 +771,310 @@ class MCServerGUI(ctk.CTk):
             text="Abrir carpeta del servidor",
             command=lambda n=nombre: self._abrir_carpeta_sv(n),
         ).pack(pady=(0, 14))
+
+    def _leer_properties(self, props_path: Path) -> dict[str, str]:
+        props: dict[str, str] = {}
+        if not props_path.exists():
+            return props
+        for linea in props_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            l = linea.strip()
+            if not l or l.startswith("#") or "=" not in l:
+                continue
+            clave, valor = l.split("=", 1)
+            props[clave.strip()] = valor.strip()
+        return props
+
+    def _actualizar_properties(self, props_path: Path, cambios: dict[str, str]):
+        lineas = (
+            props_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if props_path.exists()
+            else []
+        )
+        restantes = dict(cambios)
+        for i, linea in enumerate(lineas):
+            l = linea.strip()
+            if not l or l.startswith("#") or "=" not in l:
+                continue
+            clave = l.split("=", 1)[0].strip()
+            if clave in restantes:
+                lineas[i] = f"{clave}={restantes.pop(clave)}"
+        for clave, valor in restantes.items():
+            lineas.append(f"{clave}={valor}")
+        props_path.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+
+    def _abrir_editar_sv(self):
+        nombre = self.combo_servers.get()
+        if not nombre or nombre == "(ninguno)":
+            return
+        if self.runner.esta_corriendo():
+            messagebox.showwarning(
+                "Servidor encendido",
+                "Apagá el servidor antes de renombrarlo, editarlo o eliminarlo.",
+            )
+            return
+
+        carpeta = Path("servers") / nombre
+        if not carpeta.exists():
+            messagebox.showwarning("Error", f"No se encontró la carpeta del servidor '{nombre}'.")
+            self._refrescar_lista()
+            return
+
+        info = self._obtener_info_sv(nombre)
+        props_path = carpeta / "server.properties"
+        props = self._leer_properties(props_path)
+
+        ventana = ctk.CTkToplevel(self)
+        ventana.title(f"Editar servidor - {nombre}")
+        ventana.geometry("440x520")
+        ventana.grab_set()
+
+        estado = {"nombre": nombre}
+
+        def _verificar_apagado() -> bool:
+            if self.runner.esta_corriendo():
+                messagebox.showwarning(
+                    "Servidor encendido",
+                    "Apagá el servidor antes de realizar esta acción.",
+                    parent=ventana,
+                )
+                return False
+            return True
+
+        # --- Sección Renombrar ---
+        sec_ren = ctk.CTkFrame(ventana)
+        sec_ren.pack(fill="x", padx=16, pady=(14, 8))
+
+        ctk.CTkLabel(
+            sec_ren, text="Renombrar servidor", font=ctk.CTkFont(size=14, weight="bold")
+        ).pack(anchor="w", padx=12, pady=(10, 4))
+
+        fila_ren = ctk.CTkFrame(sec_ren, fg_color="transparent")
+        fila_ren.pack(fill="x", padx=12, pady=(0, 12))
+
+        entry_nuevo_nombre = ctk.CTkEntry(fila_ren)
+        entry_nuevo_nombre.insert(0, nombre)
+        entry_nuevo_nombre.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _renombrar():
+            if not _verificar_apagado():
+                return
+            actual = estado["nombre"]
+            nuevo = entry_nuevo_nombre.get().strip()
+            if nuevo == actual:
+                return
+            if not self._validar_nombre_sv(nuevo):
+                messagebox.showwarning(
+                    "Nombre inválido",
+                    "El nombre contiene caracteres inválidos para Windows o '..'.",
+                    parent=ventana,
+                )
+                return
+            origen = Path("servers") / actual
+            destino = Path("servers") / nuevo
+            if not origen.exists():
+                messagebox.showerror("Error", f"No se encontró '{actual}'.", parent=ventana)
+                return
+            if destino.exists():
+                messagebox.showwarning(
+                    "Nombre en uso",
+                    f"Ya existe un servidor llamado '{nuevo}'.",
+                    parent=ventana,
+                )
+                return
+
+            try:
+                origen.rename(destino)
+            except Exception as e:
+                messagebox.showerror("Error al renombrar", str(e), parent=ventana)
+                return
+
+            # Actualizar server_info.json si existe
+            json_path = destino / "server_info.json"
+            if json_path.exists():
+                try:
+                    datos = json.loads(json_path.read_text(encoding="utf-8"))
+                    datos["nombre"] = nuevo
+                    json_path.write_text(
+                        json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+
+            # Actualizar title en iniciar.bat
+            bat_path = destino / "iniciar.bat"
+            if bat_path.exists():
+                try:
+                    lineas_bat = bat_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    for idx, linea in enumerate(lineas_bat):
+                        if linea.strip().lower().startswith("title servidor mc - "):
+                            lineas_bat[idx] = f"title Servidor MC - {nuevo}"
+                            break
+                    bat_path.write_text("\n".join(lineas_bat), encoding="utf-8")
+                except Exception:
+                    pass
+
+            estado["nombre"] = nuevo
+            ventana.title(f"Editar servidor - {nuevo}")
+            self._refrescar_lista(seleccionar=nuevo)
+            self.log_consola(f"[✓] Servidor renombrado: '{actual}' -> '{nuevo}'.")
+
+        ctk.CTkButton(fila_ren, text="Renombrar", width=95, command=_renombrar).pack(side="right")
+
+        # --- Sección Configuración ---
+        sec_cfg = ctk.CTkFrame(ventana)
+        sec_cfg.pack(fill="x", padx=16, pady=8)
+
+        ctk.CTkLabel(
+            sec_cfg, text="Configuración", font=ctk.CTkFont(size=14, weight="bold")
+        ).pack(anchor="w", padx=12, pady=(10, 6))
+
+        grid = ctk.CTkFrame(sec_cfg, fg_color="transparent")
+        grid.pack(fill="x", padx=12)
+        grid.grid_columnconfigure(1, weight=1)
+
+        opciones_ram = ["1G", "2G", "3G", "4G", "6G", "8G"]
+        ram_actual = info["ram"] if info["ram"] != "?" else "2G"
+        if ram_actual not in opciones_ram:
+            opciones_ram.append(ram_actual)
+
+        ctk.CTkLabel(grid, text="Memoria RAM:").grid(row=0, column=0, sticky="w", pady=6, padx=(0, 10))
+        combo_ram = ctk.CTkOptionMenu(grid, values=opciones_ram)
+        combo_ram.set(ram_actual)
+        combo_ram.grid(row=0, column=1, sticky="ew", pady=6)
+
+        ctk.CTkLabel(grid, text="MOTD:").grid(row=1, column=0, sticky="w", pady=6, padx=(0, 10))
+        entry_motd = ctk.CTkEntry(grid)
+        entry_motd.insert(0, props.get("motd", ""))
+        entry_motd.grid(row=1, column=1, sticky="ew", pady=6)
+
+        ctk.CTkLabel(grid, text="Max. jugadores:").grid(row=2, column=0, sticky="w", pady=6, padx=(0, 10))
+        entry_max = ctk.CTkEntry(grid)
+        entry_max.insert(0, props.get("max-players", "10"))
+        entry_max.grid(row=2, column=1, sticky="ew", pady=6)
+
+        opciones_dif = ["peaceful", "easy", "normal", "hard"]
+        dif_actual = props.get("difficulty", "normal").lower()
+        if dif_actual not in opciones_dif:
+            dif_actual = "normal"
+
+        ctk.CTkLabel(grid, text="Dificultad:").grid(row=3, column=0, sticky="w", pady=6, padx=(0, 10))
+        combo_dif = ctk.CTkOptionMenu(grid, values=opciones_dif)
+        combo_dif.set(dif_actual)
+        combo_dif.grid(row=3, column=1, sticky="ew", pady=6)
+
+        var_prem = ctk.BooleanVar(value=props.get("online-mode", "false").lower() == "true")
+        ctk.CTkCheckBox(
+            sec_cfg, text="Solo usuarios Premium (online-mode=true)", variable=var_prem
+        ).pack(anchor="w", padx=12, pady=(8, 10))
+
+        def _guardar():
+            if not _verificar_apagado():
+                return
+            actual = estado["nombre"]
+            carp = Path("servers") / actual
+            if not carp.exists():
+                messagebox.showerror("Error", f"No se encontró '{actual}'.", parent=ventana)
+                return
+
+            max_txt = entry_max.get().strip()
+            if not max_txt.isdigit() or int(max_txt) < 1:
+                messagebox.showwarning(
+                    "Valor inválido",
+                    "Max. jugadores debe ser un número entero mayor o igual a 1.",
+                    parent=ventana,
+                )
+                return
+
+            nueva_ram = combo_ram.get()
+            nuevo_motd = entry_motd.get().strip()
+            nueva_dif = combo_dif.get()
+            nuevo_online = "true" if var_prem.get() else "false"
+
+            try:
+                # 1. Actualizar server.properties
+                self._actualizar_properties(
+                    carp / "server.properties",
+                    {
+                        "motd": nuevo_motd,
+                        "max-players": max_txt,
+                        "difficulty": nueva_dif,
+                        "online-mode": nuevo_online,
+                    },
+                )
+
+                # 2. Actualizar -Xms / -Xmx en iniciar.bat
+                bat_path = carp / "iniciar.bat"
+                if bat_path.exists():
+                    lineas_bat = bat_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    for idx, linea in enumerate(lineas_bat):
+                        l_low = linea.strip().lower()
+                        if l_low.startswith(("rem ", "rem\t", "::", "echo ", "echo.")) or l_low in ("rem", "echo"):
+                            continue
+                        if "-jar" in linea and "server.jar" in linea:
+                            linea = re.sub(r"-Xms\S+", f"-Xms{nueva_ram}", linea)
+                            linea = re.sub(r"-Xmx\S+", f"-Xmx{nueva_ram}", linea)
+                            lineas_bat[idx] = linea
+                            break
+                    bat_path.write_text("\n".join(lineas_bat), encoding="utf-8")
+
+                # 3. Actualizar server_info.json si existe
+                json_path = carp / "server_info.json"
+                if json_path.exists():
+                    try:
+                        datos = json.loads(json_path.read_text(encoding="utf-8"))
+                        datos["ram"] = nueva_ram
+                        json_path.write_text(
+                            json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
+                        )
+                    except Exception:
+                        pass
+            except Exception as e:
+                messagebox.showerror("Error al guardar", str(e), parent=ventana)
+                return
+
+            self._actualizar_info_sv()
+            self.log_consola(f"[✓] Configuración de '{actual}' guardada.")
+            ventana.destroy()
+
+        ctk.CTkButton(sec_cfg, text="Guardar cambios", height=34, command=_guardar).pack(
+            fill="x", padx=12, pady=(0, 12)
+        )
+
+        # --- Sección Eliminar ---
+        sec_del = ctk.CTkFrame(ventana)
+        sec_del.pack(fill="x", padx=16, pady=(8, 14))
+
+        def _eliminar():
+            if not _verificar_apagado():
+                return
+            actual = estado["nombre"]
+            carp = Path("servers") / actual
+            if not messagebox.askyesno(
+                "Eliminar servidor",
+                f"¿Seguro que querés eliminar '{actual}'?\n\nSe borrará toda la carpeta y el mundo para siempre. Esta acción es irreversible.",
+                icon="warning",
+                parent=ventana,
+            ):
+                return
+            try:
+                if carp.exists():
+                    shutil.rmtree(carp)
+            except Exception as e:
+                messagebox.showerror("Error al eliminar", str(e), parent=ventana)
+                return
+
+            self.log_consola(f"[✓] Servidor '{actual}' eliminado.")
+            ventana.destroy()
+            self._refrescar_lista()
+
+        ctk.CTkButton(
+            sec_del,
+            text="Eliminar servidor",
+            height=34,
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            command=_eliminar,
+        ).pack(fill="x", padx=12, pady=12)
 
 
 if __name__ == "__main__":

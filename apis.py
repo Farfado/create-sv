@@ -3,12 +3,12 @@ from pathlib import Path
 import requests
 
 
-def descargar_archivo(url: str, destino: Path, on_progress=None):
+def descargar_archivo(url: str, destino: Path, on_progress=None, headers=None):
     """Descarga un archivo reportando el progreso (0.0 a 1.0) si se pasa on_progress."""
     print(f"\n[↓] Descargando desde: {url}")
     tmp_path = destino.with_suffix(".tmp")
     try:
-        with requests.get(url, stream=True, timeout=60) as r:
+        with requests.get(url, stream=True, timeout=60, headers=headers) as r:
             r.raise_for_status()
             total = int(r.headers.get("content-length", 0))
             descargado = 0
@@ -33,26 +33,29 @@ def descargar_archivo(url: str, destino: Path, on_progress=None):
 
 
 def descargar_paper(version: str, destino: Path, on_progress=None):
-    """Busca el último build de PaperMC para la versión indicada y lo descarga."""
-    base_url = f"https://api.papermc.io/v2/projects/paper/versions/{version}"
-    res = requests.get(base_url, timeout=30)
+    """Busca el último build estable de PaperMC (Fill v3) para la versión indicada y lo descarga."""
+    headers = {"User-Agent": "mc-server-creator/1.0.0 (https://github.com/mc-server-creator)"}
+    builds_url = f"https://fill.papermc.io/v3/projects/paper/versions/{version}/builds"
+    res = requests.get(builds_url, headers=headers, timeout=30)
     if res.status_code == 404:
         raise ValueError(f"PaperMC no tiene la versión {version} disponible.")
     res.raise_for_status()
 
-    builds = res.json().get("builds", [])
+    builds = res.json()
     if not builds:
         raise ValueError(f"No se encontraron builds para Paper {version}.")
 
-    ultimo_build = builds[-1]
-    build_url = f"{base_url}/builds/{ultimo_build}"
-    build_res = requests.get(build_url, timeout=30)
-    build_res.raise_for_status()
-    build_data = build_res.json()
-    nombre_jar = build_data["downloads"]["application"]["name"]
+    con_descarga = [
+        b for b in builds if b.get("downloads", {}).get("server:default", {}).get("url")
+    ]
+    if not con_descarga:
+        raise ValueError(f"No se encontraron descargas de servidor para Paper {version}.")
 
-    download_url = f"{build_url}/downloads/{nombre_jar}"
-    descargar_archivo(download_url, destino, on_progress=on_progress)
+    estables = [b for b in con_descarga if b.get("channel") == "STABLE"]
+    build_elegido = max(estables or con_descarga, key=lambda b: b.get("id", 0))
+    download_url = build_elegido["downloads"]["server:default"]["url"]
+
+    descargar_archivo(download_url, destino, on_progress=on_progress, headers=headers)
 
 
 def descargar_vanilla(version: str, destino: Path, on_progress=None):
