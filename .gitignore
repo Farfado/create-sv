@@ -1,0 +1,11 @@
+# Servidores generados (mundos, jars, logs, configs)
+servers/
+
+# Ejecutable local de playit.gg
+playit.exe
+
+# Caché y entorno de Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

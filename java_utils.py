@@ -1,0 +1,69 @@
+import os
+import re
+import subprocess
+from pathlib import Path
+
+
+def java_requerido(version_mc: str) -> int:
+    """Determina la versión mínima de Java según la versión de Minecraft."""
+    partes = version_mc.split(".")
+    if len(partes) < 2:
+        return 17
+    minor = int(partes[1])
+    patch = int(partes[2]) if len(partes) > 2 and partes[2].isdigit() else 0
+
+    if minor <= 16:
+        return 11  # 1.16.5 y anteriores (Java 8 o 11)
+    elif minor == 17 or (minor == 20 and patch < 5) or (18 <= minor <= 19):
+        return 17  # 1.17 a 1.20.4
+    else:
+        return 21  # 1.20.5 en adelante (incluye 1.21)
+
+
+def obtener_version_java(ruta_java: str) -> int | None:
+    """Ejecuta `java -version` y devuelve el número mayor (8, 11, 17, 21)."""
+    try:
+        res = subprocess.run(
+            [ruta_java, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        salida = res.stderr + res.stdout
+        match = re.search(r'version "(\d+)(?:\.(\d+))?', salida)
+        if not match:
+            return None
+        major = int(match.group(1))
+        # En Java 8 el formato es "1.8.0_xxx"
+        if major == 1 and match.group(2):
+            return int(match.group(2))
+        return major
+    except Exception:
+        return None
+
+
+def buscar_java_instalado(version_objetivo: int) -> str | None:
+    """Busca un ejecutable java.exe compatible en Windows."""
+    candidatos = ["java"]  # Primero el Java del PATH
+
+    rutas_base = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Java",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Eclipse Adoptium",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "AdoptOpenJDK",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Java",
+    ]
+
+    for base in rutas_base:
+        if base.exists():
+            for exe in base.rglob("java.exe"):
+                candidatos.append(str(exe))
+
+    for ruta in candidatos:
+        ver = obtener_version_java(ruta)
+        if ver == version_objetivo:
+            return ruta
+        # Si pide Java 11, Java 8 también suele servir para 1.16.5
+        if version_objetivo == 11 and ver == 8:
+            return ruta
+
+    return None
