@@ -68,11 +68,13 @@ def pedir_datos():
 
     playit_resp = input("\n5. ¿Querés integrar el arranque de playit.gg en el .bat? (s/n): ").strip().lower()
     usar_playit = playit_resp == "s"
+    modo_resp = input("\n6. ¿Usuarios premium (p) o no premium (np)? [Enter = np]: ").strip().lower()
+    online_mode = "true" if modo_resp == "p" else "false"
 
-    return nombre, version, motor, ram, usar_playit
+    return nombre, version, motor, ram, usar_playit, online_mode
 
 
-def crear_servidor(nombre, version, motor, ram, usar_playit):
+def crear_servidor(nombre, version, motor, ram, usar_playit, online_mode):
     carpeta_sv = Path("servers") / nombre
     carpeta_sv.mkdir(parents=True, exist_ok=True)
     jar_path = carpeta_sv / "server.jar"
@@ -99,7 +101,7 @@ def crear_servidor(nombre, version, motor, ram, usar_playit):
     # Crear server.properties base
     properties = (
         f"motd={nombre} ({version} - {motor})\n"
-        f"online-mode=false\n"
+        f"online-mode={online_mode}\n"
         f"difficulty=normal\n"
         f"max-players=10\n"
     )
@@ -155,13 +157,61 @@ def crear_servidor(nombre, version, motor, ram, usar_playit):
 
     (carpeta_sv / "iniciar.bat").write_text("\n".join(lineas_bat), encoding="utf-8")
 
+def modificar_config_servidor():
+    carpeta_servers = Path("servers")
+    if not carpeta_servers.exists():
+        print("\n[!] Todavía no creaste ningún servidor.")
+        return
+
+    servidores = [
+        d for d in sorted(carpeta_servers.iterdir())
+        if d.is_dir() and (d / "server.properties").exists()
+    ]
+
+    if not servidores:
+        print("\n[!] No se encontraron servidores con 'server.properties'.")
+        return
+
+    print("\n=== MODIFICAR CONFIGURACIÓN ===")
+    for i, sv in enumerate(servidores, start=1):
+        print(f"   [{i}] {sv.name}")
+
+    opcion = input("\nElegí el número del servidor (Enter para cancelar): ").strip()
+    if not opcion.isdigit():
+        return
+
+    indice = int(opcion) - 1
+    if not (0 <= indice < len(servidores)):
+        print("[!] Opción inválida.")
+        return
+
+    props_path = servidores[indice] / "server.properties"
+    lineas = props_path.read_text(encoding="utf-8").splitlines()
+
+    modo_resp = input("¿Usuarios premium (p) o no premium (np)?: ").strip().lower()
+    nuevo_valor = "true" if modo_resp == "p" else "false"
+
+    encontrado = False
+    for idx, linea in enumerate(lineas):
+        if linea.strip().startswith("online-mode="):
+            lineas[idx] = f"online-mode={nuevo_valor}"
+            encontrado = True
+            break
+
+    if not encontrado:
+        lineas.append(f"online-mode={nuevo_valor}")
+
+    props_path.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+    estado = "premium (online-mode=true)" if nuevo_valor == "true" else "no premium (online-mode=false)"
+    print(f"\n[✓] Configuración de '{servidores[indice].name}' actualizada a {estado}.")
 
 def menu_principal():
     while True:
         print("\n=== CREADOR Y GESTOR DE SERVIDORES DE MINECRAFT ===")
         print("   [1] Crear servidor nuevo")
         print("   [2] Iniciar servidor existente")
-        print("   [3] Salir")
+        print("   [3] Modificar configuración de un servidor")
+        print("   [4] Salir")
 
         opcion = input("\nElegí una opción: ").strip()
         if opcion == "1":
@@ -173,6 +223,8 @@ def menu_principal():
         elif opcion == "2":
             iniciar_servidor_existente()
         elif opcion == "3":
+            modificar_config_servidor()
+        elif opcion == "4":
             break
         else:
             print("[!] Opción no válida.")
