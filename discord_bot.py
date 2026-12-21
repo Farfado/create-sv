@@ -3,12 +3,11 @@ import os
 import subprocess
 from pathlib import Path
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 BASE_DIR = Path(__file__).resolve().parent
 SERVERS_DIR = BASE_DIR / "servers"
-
-# Configuracion (podes usar variables de entorno o pegarlo en bot_config.json)
 CONFIG_PATH = BASE_DIR / "bot_config.json"
 
 
@@ -17,35 +16,33 @@ def cargar_config():
         return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     return {
         "token": os.getenv("DISCORD_BOT_TOKEN", ""),
-        "allowed_users": [],  # Lista de IDs numericos de Discord (ej: [123456789012345678])
-        "prefix": "!",
+        "allowed_users": [],
     }
 
 
 cfg = cargar_config()
 TOKEN = cfg.get("token", "").strip()
 ALLOWED_USERS = set(int(x) for x in cfg.get("allowed_users", []))
-PREFIX = cfg.get("prefix", "!")
 
 intents = discord.Intents.default()
-intents.message_content = True
-bot = commands.Bot(command_prefix=PREFIX, intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Diccionario de procesos activos: { "nombre_sv": subprocess.Popen }
+# Procesos activos: { "nombre_sv": subprocess.Popen }
 PROCESOS: dict[str, subprocess.Popen] = {}
 
 
-def es_autorizado(ctx: commands.Context) -> bool:
+def es_autorizado(user_id: int) -> bool:
     if not ALLOWED_USERS:
-        return True  # Si la lista esta vacia, avisa abajo, pero mejor completarla
-    return ctx.author.id in ALLOWED_USERS
+        return True
+    return user_id in ALLOWED_USERS
 
 
 def listar_servidores() -> list[str]:
     if not SERVERS_DIR.exists():
         return []
     return sorted(
-        d.name for d in SERVERS_DIR.iterdir() if d.is_dir() and (d / "server_info.json").exists()
+        d.name for d in SERVERS_DIR.iterdir()
+        if d.is_dir() and (d / "server_info.json").exists()
     )
 
 
@@ -61,65 +58,12 @@ def esta_corriendo(nombre: str) -> bool:
     return proc is not None and proc.poll() is None
 
 
-@bot.event
-async def on_ready():
-    print(f"[✓] Bot conectado como {bot.user}")
-    if not ALLOWED_USERS:
-        print("[!] AVISO: 'allowed_users' esta vacio en bot_config.json. Agrega tu ID de Discord.")
-
-
-@bot.command(name="lista")
-async def cmd_lista(ctx: commands.Context):
-    """Lista los servidores creados y su estado."""
-    if not es_autorizado(ctx):
-        return await ctx.send("⛔ No tenés permiso para usar este bot.")
-
-    svs = listar_servidores()
-    if not svs:
-        return await ctx.send("No hay servidores creados en `servers/`.")
-
-    lineas = []
-    for nombre in svs:
-        info = leer_info(nombre)
-        estado = "🟢 ONLINE" if esta_corriendo(nombre) else "🔴 OFFLINE"
-        motor = info.get("motor", "?").capitalize()
-        ver = info.get("version", "?")
-        lineas.append(f"{estado} — **{nombre}** ({motor} {ver})")
-
-    await ctx.send("\n".join(lineas))
-
-
-@bot.command(name="ip")
-async def cmd_ip(ctx: commands.Context, nombre: str):
-    """Muestra los datos de conexión guardados de un servidor."""
-    if not es_autorizado(ctx):
-        return await ctx.send("⛔ No tenés permiso para usar este bot.")
-
-    info = leer_info(nombre)
-    if not info:
-        return await ctx.send(f"No existe el servidor `{nombre}`.")
-
-    ip_java = info.get("direccion") or "Sin IP pública configurada (usá LAN o playit.gg)"
-    msg = f"**{nombre}**\nJava: `{ip_java}`"
-    if info.get("crossplay"):
-        ip_bd = info.get("direccion_bedrock") or info.get("direccion") or "Sin IP pública"
-        puerto = info.get("puerto_bedrock") or "19132"
-        msg += f"\nBedrock: `{ip_bd}:{puerto}`"
-
-    await ctx.send(msg)
-
-
-@bot.command(name="start")
-async def cmd_start(ctx: commands.Context, nombre: str):
-    """Inicia un servidor de la carpeta servers/."""
-    if not es_autorizado(ctx):
-        return await ctx.send("⛔ No tenés permiso para usar este bot.")
-
+def iniciar_servidor(nombre: str) -> tuple[bool, str]:
     carpeta = SERVERS_DIR / nombre
     if not carpeta.exists():
-        return await ctx.send(f"No existe el servidor `{nombre}`.")
+        return False, f"No existe el servidor `{nombre}`."
     if esta_corriendo(nombre):
-        return await ctx.send(f"El servidor `{nombre}` ya está encendido.")
+        return False, f"El servidor `{nombre}` ya está encendido."
 
     bat = carpeta / "iniciar.bat"
     jar = carpeta / "server.jar"
@@ -148,50 +92,179 @@ async def cmd_start(ctx: commands.Context, nombre: str):
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         else:
-            return await ctx.send(f"No encontré `iniciar.bat` ni `server.jar` en `{nombre}`.")
+            return False, f"No encontré `iniciar.bat` ni `server.jar` en `{nombre}`."
 
         PROCESOS[nombre] = proc
-        await ctx.send(f"🟢 Iniciando **{nombre}**...")
+        return True, f"Iniciando **{nombre}**..."
     except Exception as e:
-        await ctx.send(f"❌ Error al iniciar `{nombre}`: `{e}`")
+        return False, f"Error al iniciar `{nombre}`: `{e}`"
 
 
-@bot.command(name="stop")
-async def cmd_stop(ctx: commands.Context, nombre: str):
-    """Detiene un servidor iniciado por el bot."""
-    if not es_autorizado(ctx):
-        return await ctx.send("⛔ No tenés permiso para usar este bot.")
-
+def detener_servidor(nombre: str) -> tuple[bool, str]:
     proc = PROCESOS.get(nombre)
     if not proc or proc.poll() is not None:
-        return await ctx.send(f"El servidor `{nombre}` no fue iniciado por el bot o ya está apagado.")
-
+        return False, f"El servidor `{nombre}` no fue iniciado por el bot o ya está apagado."
     try:
         if proc.stdin:
             proc.stdin.write("stop\n")
             proc.stdin.flush()
-        await ctx.send(f"🛑 Enviando `stop` a **{nombre}**...")
+        return True, f"Enviando `stop` a **{nombre}**..."
     except Exception as e:
-        await ctx.send(f"❌ Error enviando stop: `{e}`")
+        return False, f"Error enviando stop: `{e}`"
 
 
-@bot.command(name="cmd")
-async def cmd_enviar(ctx: commands.Context, nombre: str, *, comando: str):
-    """Manda un comando a la consola del servidor. Ej: !cmd survival say Hola"""
-    if not es_autorizado(ctx):
-        return await ctx.send("⛔ No tenés permiso para usar este bot.")
+def crear_embed_servidor(nombre: str) -> discord.Embed:
+    info = leer_info(nombre)
+    online = esta_corriendo(nombre)
+    color = discord.Color.green() if online else discord.Color.red()
+    estado = "🟢 ONLINE" if online else "🔴 OFFLINE"
 
+    embed = discord.Embed(
+        title=f"Servidor: {nombre}",
+        description=f"Estado: **{estado}**",
+        color=color,
+    )
+    motor = info.get("motor", "?").capitalize()
+    ver = info.get("version", "?")
+    ram = info.get("ram", "?")
+    embed.add_field(name="Motor / Versión", value=f"{motor} {ver}", inline=True)
+    embed.add_field(name="RAM", value=f"{ram}", inline=True)
+
+    ip_java = info.get("direccion") or "Sin IP pública (usá LAN o playit.gg)"
+    embed.add_field(name="Java", value=f"`{ip_java}`", inline=False)
+    if info.get("crossplay"):
+        ip_bd = info.get("direccion_bedrock") or info.get("direccion") or "Sin IP pública"
+        puerto = info.get("puerto_bedrock") or "19132"
+        embed.add_field(name="Bedrock", value=f"`{ip_bd}:{puerto}`", inline=False)
+
+    return embed
+
+
+class ControlesServidorView(discord.ui.View):
+    def __init__(self, nombre: str):
+        super().__init__(timeout=300)
+        self.nombre = nombre
+
+    @discord.ui.button(label="Iniciar", style=discord.ButtonStyle.success, emoji="▶️")
+    async def btn_iniciar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not es_autorizado(interaction.user.id):
+            return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+        ok, msg = iniciar_servidor(self.nombre)
+        await interaction.response.send_message(msg, ephemeral=not ok)
+        await interaction.message.edit(embed=crear_embed_servidor(self.nombre), view=self)
+
+    @discord.ui.button(label="Detener", style=discord.ButtonStyle.danger, emoji="⏹️")
+    async def btn_detener(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not es_autorizado(interaction.user.id):
+            return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+        ok, msg = detener_servidor(self.nombre)
+        await interaction.response.send_message(msg, ephemeral=not ok)
+        await interaction.message.edit(embed=crear_embed_servidor(self.nombre), view=self)
+
+    @discord.ui.button(label="Actualizar", style=discord.ButtonStyle.secondary, emoji="🔄")
+    async def btn_refrescar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not es_autorizado(interaction.user.id):
+            return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+        await interaction.response.edit_message(embed=crear_embed_servidor(self.nombre), view=self)
+
+
+async def autocomplete_servidores(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    svs = listar_servidores()
+    return [
+        app_commands.Choice(name=s, value=s)
+        for s in svs if current.lower() in s.lower()
+    ][:25]
+
+
+@bot.event
+async def on_ready():
+    try:
+        synced = await bot.tree.sync()
+        print(f"[✓] Bot conectado como {bot.user} | {len(synced)} comandos / sincronizados.")
+    except Exception as e:
+        print(f"[X] Error sincronizando comandos: {e}")
+
+
+@bot.tree.command(name="lista", description="Muestra todos los servidores y su estado")
+async def slash_lista(interaction: discord.Interaction):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+
+    svs = listar_servidores()
+    if not svs:
+        return await interaction.response.send_message("No hay servidores creados en `servers/`.")
+
+    embed = discord.Embed(title="Mis servidores de Minecraft", color=discord.Color.blurple())
+    for nombre in svs:
+        info = leer_info(nombre)
+        estado = "🟢 ONLINE" if esta_corriendo(nombre) else "🔴 OFFLINE"
+        motor = info.get("motor", "?").capitalize()
+        ver = info.get("version", "?")
+        embed.add_field(name=f"{estado} — {nombre}", value=f"{motor} {ver}", inline=False)
+
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="panel", description="Abre un panel con botones para controlar un servidor")
+@app_commands.describe(nombre="Elegí el servidor")
+@app_commands.autocomplete(nombre=autocomplete_servidores)
+async def slash_panel(interaction: discord.Interaction, nombre: str):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+    if nombre not in listar_servidores():
+        return await interaction.response.send_message(f"No existe el servidor `{nombre}`.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=crear_embed_servidor(nombre),
+        view=ControlesServidorView(nombre),
+    )
+
+
+@bot.tree.command(name="start", description="Enciende un servidor")
+@app_commands.autocomplete(nombre=autocomplete_servidores)
+async def slash_start(interaction: discord.Interaction, nombre: str):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+    ok, msg = iniciar_servidor(nombre)
+    await interaction.response.send_message(msg, ephemeral=not ok)
+
+
+@bot.tree.command(name="stop", description="Detiene un servidor iniciado por el bot")
+@app_commands.autocomplete(nombre=autocomplete_servidores)
+async def slash_stop(interaction: discord.Interaction, nombre: str):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+    ok, msg = detener_servidor(nombre)
+    await interaction.response.send_message(msg, ephemeral=not ok)
+
+
+@bot.tree.command(name="ip", description="Muestra la IP y datos de conexión de un servidor")
+@app_commands.autocomplete(nombre=autocomplete_servidores)
+async def slash_ip(interaction: discord.Interaction, nombre: str):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
+    if nombre not in listar_servidores():
+        return await interaction.response.send_message(f"No existe el servidor `{nombre}`.", ephemeral=True)
+    await interaction.response.send_message(embed=crear_embed_servidor(nombre))
+
+
+@bot.tree.command(name="cmd", description="Manda un comando a la consola del servidor")
+@app_commands.autocomplete(nombre=autocomplete_servidores)
+@app_commands.describe(nombre="Elegí el servidor", comando="Ej: say Hola a todos")
+async def slash_cmd(interaction: discord.Interaction, nombre: str, comando: str):
+    if not es_autorizado(interaction.user.id):
+        return await interaction.response.send_message("⛔ No tenés permiso.", ephemeral=True)
     proc = PROCESOS.get(nombre)
     if not proc or proc.poll() is not None:
-        return await ctx.send(f"El servidor `{nombre}` no está corriendo desde el bot.")
-
+        return await interaction.response.send_message(f"El servidor `{nombre}` no está corriendo desde el bot.", ephemeral=True)
     try:
         if proc.stdin:
             proc.stdin.write(f"{comando}\n")
             proc.stdin.flush()
-        await ctx.send(f"✅ Comando enviado a **{nombre}**: `{comando}`")
+        await interaction.response.send_message(f"✅ Comando enviado a **{nombre}**: `{comando}`")
     except Exception as e:
-        await ctx.send(f"❌ Error enviando comando: `{e}`")
+        await interaction.response.send_message(f"❌ Error enviando comando: `{e}`", ephemeral=True)
 
 
 if __name__ == "__main__":

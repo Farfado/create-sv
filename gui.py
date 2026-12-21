@@ -1,8 +1,10 @@
 import json
+import os
+import sys
+import subprocess
 import socket
 import re
 import shutil
-import subprocess
 import threading
 import time
 import zipfile
@@ -37,7 +39,7 @@ class MCServerGUI(ctk.CTk):
         self.title("MC Server Creator")
         self.geometry("880x620")
         self.minsize(820, 560)
-
+        self.bot_proc = None
         self._cerrando = False
 
         self.runner = ServerRunner(
@@ -46,10 +48,22 @@ class MCServerGUI(ctk.CTk):
             on_players_change=lambda lista: self._safe_after(lambda l=lista: self._renderizar_jugadores(l)),
         )
 
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=16, pady=(12, 4))
+
         titulo = ctk.CTkLabel(
-            self, text="MC Server Creator", font=ctk.CTkFont(size=22, weight="bold")
+            header, text="MC Server Creator", font=ctk.CTkFont(size=22, weight="bold")
         )
-        titulo.pack(pady=(12, 6))
+        titulo.pack(side="left")
+
+        self.btn_discord_bot = ctk.CTkButton(
+            header,
+            text="Bot Discord: OFF",
+            width=150,
+            fg_color="#3a3f4b",
+            command=self._toggle_discord_bot,
+        )
+        self.btn_discord_bot.pack(side="right")
 
         self.tabs = ctk.CTkTabview(self)
         self.tabs.pack(fill="both", expand=True, padx=16, pady=(0, 12))
@@ -100,6 +114,8 @@ class MCServerGUI(ctk.CTk):
                         time.sleep(0.2)
                     if self.runner.esta_corriendo():
                         self.runner.forzar_cierre()
+                    if self.bot_proc and self.bot_proc.poll() is None:
+                        self.bot_proc.terminate()
                     self._safe_after(self.destroy)
 
                 threading.Thread(target=_esperar_y_cerrar, daemon=True).start()
@@ -109,6 +125,8 @@ class MCServerGUI(ctk.CTk):
                 "Si salís sin detenerlo, el proceso de Java quedará corriendo en segundo plano.\n¿Salir igualmente?",
             ):
                 return
+        if self.bot_proc and self.bot_proc.poll() is None:
+            self.bot_proc.terminate()
         self.destroy()
 
     def _cargar_versiones(self):
@@ -226,7 +244,7 @@ class MCServerGUI(ctk.CTk):
                 fg_color="#0891b2",
                 command=lambda n=nombre: self.runner.enviar_comando(f"whitelist add {n}"),
             ).grid(row=2, column=0, columnspan=3, padx=2, pady=2, sticky="ew")
-
+        
     # ---------------- TAB CREAR ----------------
     def _construir_tab_crear(self):
         f = self.tab_crear
@@ -1688,6 +1706,16 @@ class MCServerGUI(ctk.CTk):
             hover_color="#b91c1c",
             command=_eliminar,
         ).pack(fill="x", padx=12, pady=12)
+    def _toggle_discord_bot(self):
+        if self.bot_proc and self.bot_proc.poll() is None:
+            self.bot_proc.terminate()
+            self.bot_proc = None
+            self.btn_discord_bot.configure(text="Bot Discord: OFF", fg_color="#3a3f4b")
+        else:
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "discord_bot.py")
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self.bot_proc = subprocess.Popen([sys.executable, script], creationflags=flags)
+            self.btn_discord_bot.configure(text="Bot Discord: ON", fg_color="#2e7d32")
 
 
 if __name__ == "__main__":
