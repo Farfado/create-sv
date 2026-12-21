@@ -9,9 +9,12 @@ def java_requerido(version_mc: str) -> int:
     partes = version_mc.split(".")
     if len(partes) < 2 or not partes[0].isdigit() or not partes[1].isdigit():
         return 17
+    major = int(partes[0])
     minor = int(partes[1])
     patch = int(partes[2]) if len(partes) > 2 and partes[2].isdigit() else 0
 
+    if major >= 26:
+        return 25  # Nuevo esquema de versiones 26.x en adelante
     if minor <= 12:
         return 8   # 1.12.2 y anteriores requieren Java 8
     elif minor <= 16:
@@ -46,6 +49,46 @@ def obtener_version_java(ruta_java: str) -> int | None:
     except Exception:
         return None
 
+def instalar_java(version_objetivo: int, on_log=None) -> bool:
+    """Instala Java (Eclipse Temurin JRE) usando winget en Windows."""
+    emit = on_log if on_log else (lambda msg: None)
+    paquetes = {
+        8: "EclipseAdoptium.Temurin.8.JRE",
+        11: "EclipseAdoptium.Temurin.11.JRE",
+        17: "EclipseAdoptium.Temurin.17.JRE",
+        21: "EclipseAdoptium.Temurin.21.JRE",
+        25: "EclipseAdoptium.Temurin.25.JRE",
+    }
+    pkg_id = paquetes.get(version_objetivo, "EclipseAdoptium.Temurin.25.JRE")
+    pkg_id = paquetes.get(version_objetivo, "EclipseAdoptium.Temurin.21.JRE")
+    emit(f"[+] Instalando Java {version_objetivo} ({pkg_id}) con winget...")
+    try:
+        res = subprocess.run(
+            [
+                "winget",
+                "install",
+                "--id",
+                pkg_id,
+                "-e",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        if res.returncode == 0:
+            emit(f"[✓] Java {version_objetivo} instalado correctamente.")
+            return True
+        emit(f"[!] winget devolvió código {res.returncode}. Probá instalarlo manualmente.")
+        return False
+    except FileNotFoundError:
+        emit("[X] No se encontró 'winget' en el sistema.")
+        return False
+    except Exception as e:
+        emit(f"[X] Error al instalar Java: {e}")
+        return False
 
 def buscar_java_instalado(version_objetivo: int) -> str | None:
     """Busca un ejecutable java.exe compatible en Windows."""

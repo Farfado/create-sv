@@ -130,13 +130,18 @@ def descargar_desde_modrinth(
             emit(f"[!] '{slug}' no tiene versión compatible para {loader} {version_mc}.")
             return False
 
-        archivo = versiones[0]["files"][0]
+        # Priorizar releases estables antes que beta/alpha
+        estables = [v for v in versiones if v.get("version_type") == "release"]
+        elegida = estables[0] if estables else versiones[0]
+
+        archivo = elegida["files"][0]
         download_url = archivo["url"]
         nombre_archivo = archivo["filename"]
 
         carpeta_destino.mkdir(parents=True, exist_ok=True)
         destino = carpeta_destino / nombre_archivo
         descargar_archivo(download_url, destino)
+        emit(f"[✓] {nombre_archivo} instalado.")
         return True
     except Exception as e:
         emit(f"[X] Error descargando '{slug}': {e}")
@@ -151,9 +156,12 @@ def instalar_esenciales(motor: str, version_mc: str, carpeta_sv: Path, on_log=No
         mods_esenciales = [
             "fabric-api",   # Requerido por casi todos los mods de Fabric
             "lithium",      # Optimización general del servidor
-            "phosphor",     # Optimización de iluminación (1.16 - 1.19)
             "ferrite-core", # Reduce uso de memoria RAM
         ]
+        # Phosphor solo aplica de 1.16 a 1.19.4
+        partes = version_mc.split(".")
+        if len(partes) >= 2 and partes[0] == "1" and partes[1].isdigit() and 16 <= int(partes[1]) <= 19:
+            mods_esenciales.append("phosphor")
         emit("[+] Instalando mods de optimización para Fabric...")
         for mod in mods_esenciales:
             descargar_desde_modrinth(mod, version_mc, "fabric", destino, on_log=on_log)
@@ -172,12 +180,19 @@ def instalar_esenciales(motor: str, version_mc: str, carpeta_sv: Path, on_log=No
         emit(f"[!] El instalador automático de esenciales no aplica para '{motor}'.")
 
 
-def instalar_crossplay(motor: str, carpeta_sv: Path, on_log=None) -> bool:
+def instalar_crossplay(motor: str, carpeta_sv: Path, version_mc: str = "", on_log=None) -> bool:
     """Instala GeyserMC y Floodgate en servidores Paper para permitir crossplay Java + Bedrock."""
     emit = on_log if on_log else print
     if motor != "paper":
         emit(f"[!] El crossplay automático solo está disponible para Paper (motor actual: '{motor}').")
         return False
+
+    # Aviso de compatibilidad para versiones 26.x (Paper alpha)
+    if version_mc and version_mc.split(".")[0].isdigit() and int(version_mc.split(".")[0]) >= 26:
+        emit(
+            f"[!] AVISO: Paper {version_mc} es muy reciente. Si Geyser-Spigot da "
+            "ClassNotFoundException al iniciar, usá una versión estable 1.21.x."
+        )
 
     plugins_dir = carpeta_sv / "plugins"
     plugins_dir.mkdir(parents=True, exist_ok=True)

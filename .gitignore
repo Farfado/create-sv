@@ -1,11 +1,21 @@
-# Servidores generados (mundos, jars, logs, configs)
+# Servidores, mundos y backups (pesadísimos y con datos locales)
 servers/
+backups/
 
-# Ejecutable local de playit.gg
+# Binarios externos y archivos temporales
 playit.exe
+*.tmp
+*.log
 
-# Caché y entorno de Python
+# Caché y entornos virtuales de Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+env/
+
+# Configuración local de editores / SO
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

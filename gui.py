@@ -1,12 +1,16 @@
 import json
+import socket
 import re
 import shutil
 import subprocess
 import threading
 import time
+import zipfile
+from datetime import datetime
 from pathlib import Path
 import customtkinter as ctk
 from tkinter import TclError, messagebox
+from java_utils import java_requerido, buscar_java_instalado, instalar_java
 
 from apis import (
     descargar_paper,
@@ -19,9 +23,13 @@ from apis import (
 from java_utils import java_requerido, buscar_java_instalado
 from server_runner import ServerRunner
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
+BASE_DIR = Path(__file__).resolve().parent
+SERVERS_DIR = BASE_DIR / "servers"
+PLAYIT_PATH = BASE_DIR / "playit.exe"
+BACKUPS_DIR = BASE_DIR / "backups"
 
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme(str(BASE_DIR / "theme.json"))
 
 class MCServerGUI(ctk.CTk):
     def __init__(self):
@@ -34,7 +42,7 @@ class MCServerGUI(ctk.CTk):
 
         self.runner = ServerRunner(
             on_log=lambda msg: self._safe_after(lambda m=msg: self.log_consola(m)),
-            on_state_change=lambda activo: self._safe_after(lambda a=activo: self._actualizar_estado_sv(a)),
+            on_state_change=lambda estado: self._safe_after(lambda e=estado: self._actualizar_estado_sv(e)),
             on_players_change=lambda lista: self._safe_after(lambda l=lista: self._renderizar_jugadores(l)),
         )
 
@@ -78,9 +86,9 @@ class MCServerGUI(ctk.CTk):
             )
             if respuesta:
                 self._cerrando = True
-                self.btn_iniciar.configure(state="disabled")
-                self.btn_reiniciar.configure(state="disabled")
-                self.btn_apagar.configure(state="disabled")
+                self.btn_iniciar.configure(state="disabled", fg_color="gray30")
+                self.btn_reiniciar.configure(state="disabled", fg_color="gray30")
+                self.btn_apagar.configure(state="disabled", fg_color="gray30")
                 self.btn_crear.configure(state="disabled")
                 self.combo_servers.configure(state="disabled")
                 self.lbl_estado.configure(text="● Cerrando...", text_color="#f59e0b")
@@ -115,12 +123,20 @@ class MCServerGUI(ctk.CTk):
 
     def log_consola(self, texto: str):
         self.consola_box.configure(state="normal")
+        reemplazado = False
+        if "Preparing spawn area:" in texto:
+            ultima_linea = self.consola_box.get("end-2c linestart", "end-1c")
+            if "Preparing spawn area:" in ultima_linea:
+                self.consola_box.delete("end-2c linestart", "end-1c")
+                reemplazado = True
         self.consola_box.insert("end", texto + "\n")
-        lineas = int(self.consola_box.index("end-1c").split(".")[0])
-        if lineas > 1000:
-            self.consola_box.delete("1.0", f"{lineas - 1000 + 1}.0")
+        if not reemplazado:
+            lineas = int(self.consola_box.index("end-1c").split(".")[0])
+            if lineas > 1000:
+                self.consola_box.delete("1.0", f"{lineas - 1000 + 1}.0")
         self.consola_box.see("end")
         self.consola_box.configure(state="disabled")
+        texto = re.sub(r"\x1b\[[0-9;]*m", "", texto)
 
     def _abrir_selector_version(self):
         if not self.versiones_mc:
@@ -159,7 +175,7 @@ class MCServerGUI(ctk.CTk):
         renderizar()
 
     def _renderizar_jugadores(self, jugadores: list[str]):
-        self.lbl_jugadores.configure(text=f"Jugadores ({len(jugadores)})")
+        self.lbl_jugadores.configure(text=str(len(jugadores)))
         for widget in self.frame_jugadores.winfo_children():
             widget.destroy()
 
@@ -181,6 +197,7 @@ class MCServerGUI(ctk.CTk):
 
             fila_btns = ctk.CTkFrame(card, fg_color="transparent")
             fila_btns.pack(fill="x", padx=6, pady=(0, 6))
+            fila_btns.grid_columnconfigure((0, 1, 2), weight=1)
 
             acciones_jugador = [
                 ("OP", f"op {nombre}", "#2563eb"),
@@ -201,6 +218,15 @@ class MCServerGUI(ctk.CTk):
                     command=lambda c=cmd: self.runner.enviar_comando(c),
                 ).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
 
+            ctk.CTkButton(
+                fila_btns,
+                text="WL+ (Whitelist)",
+                height=22,
+                font=ctk.CTkFont(size=10),
+                fg_color="#0891b2",
+                command=lambda n=nombre: self.runner.enviar_comando(f"whitelist add {n}"),
+            ).grid(row=2, column=0, columnspan=3, padx=2, pady=2, sticky="ew")
+
     # ---------------- TAB CREAR ----------------
     def _construir_tab_crear(self):
         f = self.tab_crear
@@ -215,6 +241,7 @@ class MCServerGUI(ctk.CTk):
         ctk.CTkLabel(form, text="Versión de Minecraft:").grid(row=1, column=0, sticky="w", padx=15, pady=8)
         self.versiones_mc = []
         self.version_elegida = ctk.StringVar(value="Cargando...")
+        self.version_elegida.trace_add("write", lambda *_: self._actualizar_aviso_compat())
         self.btn_version = ctk.CTkButton(
             form,
             textvariable=self.version_elegida,
@@ -227,7 +254,12 @@ class MCServerGUI(ctk.CTk):
         threading.Thread(target=self._cargar_versiones, daemon=True).start()
 
         ctk.CTkLabel(form, text="Motor / Software:").grid(row=2, column=0, sticky="w", padx=15, pady=8)
-        self.combo_motor = ctk.CTkOptionMenu(form, values=["paper", "fabric", "vanilla", "forge"], width=260)
+        self.combo_motor = ctk.CTkOptionMenu(
+            form,
+            values=["paper", "fabric", "vanilla", "forge (manual)"],
+            width=260,
+            command=self._actualizar_aviso_compat,
+        )
         self.combo_motor.set("paper")
         self.combo_motor.grid(row=2, column=1, padx=15, pady=8)
 
@@ -253,11 +285,33 @@ class MCServerGUI(ctk.CTk):
 
         self.var_crossplay = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            form, text="Habilitar Crossplay (Bedrock + Java con Geyser/Floodgate)", variable=self.var_crossplay
+            form,
+            text="Habilitar Crossplay (Bedrock + Java, solo Paper)",
+            variable=self.var_crossplay,
+            command=self._al_cambiar_crossplay,
         ).grid(row=7, column=0, columnspan=2, sticky="w", padx=15, pady=6)
 
+        self.var_crossplay = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            form,
+            text="Habilitar Crossplay (Bedrock + Java, solo Paper)",
+            variable=self.var_crossplay,
+            command=self._al_cambiar_crossplay,
+        ).grid(row=7, column=0, columnspan=2, sticky="w", padx=15, pady=6)
+
+        self.lbl_aviso_compat = ctk.CTkLabel(
+            form,
+            text="",
+            text_color="#d97706",  # ámbar
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            wraplength=500,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_aviso_compat.grid(row=8, column=0, columnspan=2, sticky="w", padx=15, pady=(2, 6))
+
         self.btn_crear = ctk.CTkButton(form, text="Crear Servidor", width=220, height=38, command=self._iniciar_creacion)
-        self.btn_crear.grid(row=8, column=0, columnspan=2, pady=12)
+        self.btn_crear.grid(row=9, column=0, columnspan=2, pady=12)
 
         self.progress = ctk.CTkProgressBar(f, width=540)
         self.progress.set(0)
@@ -266,6 +320,41 @@ class MCServerGUI(ctk.CTk):
         self.log_box = ctk.CTkTextbox(f, width=540, height=90)
         self.log_box.pack(pady=(0, 8))
         self.log("Listo para crear servidores.")
+        self._actualizar_aviso_compat()
+
+    def _actualizar_aviso_compat(self, *_):
+        version = self.version_elegida.get().strip()
+        motor = self.combo_motor.get().strip().lower()
+        crossplay = bool(self.var_crossplay.get())
+
+        avisos = []
+        major = int(version.split(".")[0]) if version.split(".")[0].isdigit() else 0
+
+        if major >= 26:
+            avisos.append("• Esta versión usa Java 25 (se instalará si no lo tenés).")
+            if motor == "paper" and crossplay:
+                avisos.append(
+                    "• Crossplay en Paper 26.x es experimental (Geyser-Spigot puede fallar). "
+                    "Para estabilidad total se recomienda 1.21.4 o 1.21.1."
+                )
+
+        if motor == "forge":
+            avisos.append("• Forge requiere ejecutar el instalador manual en la carpeta creada.")
+        elif crossplay and motor != "paper":
+            avisos.append("• El Crossplay automático solo funciona con el motor Paper.")
+
+        if avisos:
+            self.lbl_aviso_compat.configure(text="\n".join(avisos))
+        else:
+            self.lbl_aviso_compat.configure(text="")
+
+    def _al_cambiar_crossplay(self):
+        if self.var_crossplay.get():
+            self.combo_motor.set("paper")
+            self.combo_motor.configure(state="disabled")
+        else:
+            self.combo_motor.configure(state="normal")
+        self._actualizar_aviso_compat()
 
     def _validar_nombre_sv(self, nombre: str) -> bool:
         reservados = (
@@ -295,13 +384,30 @@ class MCServerGUI(ctk.CTk):
             )
             return
 
+        if (SERVERS_DIR / nombre).exists():
+            messagebox.showwarning(
+                "Nombre en uso",
+                f"Ya existe un servidor llamado '{nombre}'. Elegí otro nombre.",
+            )
+            return
+
+        if self.var_playit.get() and not PLAYIT_PATH.exists():
+            continuar = messagebox.askyesno(
+                "Falta playit.exe",
+                f"No se encontró 'playit.exe' en la carpeta raíz:\n{PLAYIT_PATH.parent}\n\n"
+                "¿Querés crear el servidor igualmente (sin túnel automático)?",
+            )
+            if not continuar:
+                return
+
+        motor = self.combo_motor.get().split()[0]  # "forge (manual)" -> "forge"
         self.btn_crear.configure(state="disabled", text="Creando...")
         threading.Thread(
             target=self._crear_servidor_worker,
             args=(
                 nombre,
                 version,
-                self.combo_motor.get(),
+                motor,
                 self.combo_ram.get(),
                 self.var_playit.get(),
                 self.var_premium.get(),
@@ -314,15 +420,73 @@ class MCServerGUI(ctk.CTk):
     def _actualizar_progreso(self, valor: float):
         self._safe_after(lambda v=valor: self.progress.set(v))
 
+    def _generar_bat(self, carpeta_sv: Path, info: dict, on_log=None):
+        emit = on_log if on_log else (lambda msg: None)
+        nombre = info.get("nombre", carpeta_sv.name)
+        version = info.get("version", "")
+        ram = info.get("ram", "2G")
+        usar_playit = bool(info.get("playit", False))
+
+        req_java = java_requerido(version)
+        ruta_java = buscar_java_instalado(req_java)
+        if not ruta_java:
+            if messagebox.askyesno(
+                f"Falta Java {req_java}",
+                f"No se encontró Java {req_java} instalado en el sistema.\n"
+                f"¿Querés descargarlo e instalarlo automáticamente con winget?",
+            ):
+                if instalar_java(req_java, on_log=emit):
+                    ruta_java = buscar_java_instalado(req_java)
+
+        if ruta_java:
+            emit(f"[✓] Java {req_java} detectado.")
+            comando_java = f'"{ruta_java}"' if ruta_java != "java" else "java"
+        else:
+            emit(f"[!] No se encontró Java {req_java}. Se usará 'java' por defecto.")
+            comando_java = "java"
+
+        lineas_bat = ["@echo off", f"title Servidor MC - {nombre}"]
+        if usar_playit:
+            ruta_playit = PLAYIT_PATH.resolve()
+            if not ruta_playit.exists():
+                emit(
+                    f"[!] AVISO: No se encontró 'playit.exe' en la carpeta raíz ({ruta_playit.parent})."
+                )
+            lineas_bat.extend([
+                "",
+                'tasklist /FI "IMAGENAME eq playit.exe" 2>NUL | find /I /N "playit.exe">NUL',
+                'if "%ERRORLEVEL%"=="0" (',
+                "    echo [OK] playit.gg ya esta en ejecucion.",
+                ") else (",
+                f'    if exist "{ruta_playit}" (',
+                "        echo [+] Iniciando tunel playit.gg...",
+                f'        start "Playit Tunnel" "{ruta_playit}"',
+                "        timeout /t 3 /nobreak >nul",
+                "    )",
+                ")",
+                "",
+            ])
+        lineas_bat.append(f"{comando_java} -Xms{ram} -Xmx{ram} -jar server.jar nogui")
+        if usar_playit:
+            lineas_bat.append("echo [+] Cerrando tunel playit.gg...")
+            lineas_bat.append("taskkill /F /IM playit.exe >nul 2>&1")
+        lineas_bat.append("pause")
+        (carpeta_sv / "iniciar.bat").write_text("\n".join(lineas_bat), encoding="utf-8")
+
     def _crear_servidor_worker(
         self, nombre, version, motor, ram, usar_playit, premium, esenciales, usar_crossplay=False
     ):
         def log_safe(msg: str):
             self._safe_after(lambda m=msg: self.log(m))
 
+        carpeta_sv = SERVERS_DIR / nombre
+        carpeta_creada = False
         try:
-            carpeta_sv = Path("servers") / nombre
-            carpeta_sv.mkdir(parents=True, exist_ok=True)
+            if not carpeta_sv.exists():
+                carpeta_sv.mkdir(parents=True, exist_ok=True)
+                carpeta_creada = True
+            else:
+                carpeta_sv.mkdir(parents=True, exist_ok=True)
             jar_path = carpeta_sv / "server.jar"
 
             log_safe(f"[+] Creando '{nombre}' ({motor} {version})...")
@@ -348,7 +512,7 @@ class MCServerGUI(ctk.CTk):
             if usar_crossplay:
                 if motor == "paper":
                     log_safe("[+] Instalando Crossplay (GeyserMC + Floodgate)...")
-                    instalar_crossplay("paper", carpeta_sv, on_log=log_safe)
+                    instalar_crossplay("paper", carpeta_sv, version_mc=version, on_log=log_safe)
                 else:
                     log_safe("[!] Crossplay automático omitido: solo está disponible para el motor Paper.")
 
@@ -362,40 +526,6 @@ class MCServerGUI(ctk.CTk):
             )
             (carpeta_sv / "server.properties").write_text(properties, encoding="utf-8")
 
-            req_java = java_requerido(version)
-            ruta_java = buscar_java_instalado(req_java)
-            if ruta_java:
-                log_safe(f"[✓] Java {req_java} detectado.")
-                comando_java = f'"{ruta_java}"' if ruta_java != "java" else "java"
-            else:
-                log_safe(f"[!] No se encontró Java {req_java}. Se usará 'java' por defecto.")
-                comando_java = "java"
-
-            lineas_bat = ["@echo off", f"title Servidor MC - {nombre}"]
-            if usar_playit:
-                ruta_playit = Path("playit.exe").resolve()
-                if not ruta_playit.exists():
-                    log_safe(
-                        f"[!] AVISO: No se encontró 'playit.exe' en la carpeta raíz ({ruta_playit.parent})."
-                    )
-                lineas_bat.extend([
-                    "",
-                    'tasklist /FI "IMAGENAME eq playit.exe" 2>NUL | find /I /N "playit.exe">NUL',
-                    'if "%ERRORLEVEL%"=="0" (',
-                    "    echo [OK] playit.gg ya esta en ejecucion.",
-                    ") else (",
-                    f'    if exist "{ruta_playit}" (',
-                    "        echo [+] Iniciando tunel playit.gg...",
-                    f'        start "Playit Tunnel" "{ruta_playit}"',
-                    "        timeout /t 3 /nobreak >nul",
-                    "    )",
-                    ")",
-                    "",
-                ])
-            lineas_bat.append(f"{comando_java} -Xms{ram} -Xmx{ram} -jar server.jar nogui")
-            lineas_bat.append("pause")
-            (carpeta_sv / "iniciar.bat").write_text("\n".join(lineas_bat), encoding="utf-8")
-
             info = {
                 "nombre": nombre,
                 "version": version,
@@ -408,6 +538,8 @@ class MCServerGUI(ctk.CTk):
                 json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8"
             )
 
+            self._generar_bat(carpeta_sv, info, on_log=log_safe)
+
             log_safe(f"[✓] ¡Servidor '{nombre}' listo!")
             if crossplay_activo:
                 log_safe(
@@ -417,6 +549,8 @@ class MCServerGUI(ctk.CTk):
                 )
             self._safe_after(self._refrescar_lista)
         except Exception as e:
+            if carpeta_creada and carpeta_sv.exists():
+                shutil.rmtree(carpeta_sv, ignore_errors=True)
             self._actualizar_progreso(0.0)
             log_safe(f"[X] Error: {e}")
         finally:
@@ -426,168 +560,365 @@ class MCServerGUI(ctk.CTk):
     def _construir_tab_gestion(self):
         f = self.tab_gestion
 
-        # Barra superior
-        top = ctk.CTkFrame(f)
-        top.pack(fill="x", padx=8, pady=(6, 8))
+        # ---------------- FILA 1: Identidad y control ----------------
+        top = ctk.CTkFrame(
+            f, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=12
+        )
+        top.pack(fill="x", padx=12, pady=(8, 6))
+        top.grid_columnconfigure(4, weight=1)  # espaciador entre izquierda y derecha
 
         self.combo_servers = ctk.CTkOptionMenu(
             top,
             values=["(ninguno)"],
-            width=180,
+            width=200,
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
             command=lambda _: self._actualizar_info_sv(),
         )
-        self.combo_servers.pack(side="left", padx=(10, 6), pady=8)
+        self.combo_servers.grid(row=0, column=0, padx=(12, 6), pady=10)
+
+        self.btn_editar_top = ctk.CTkButton(
+            top,
+            text="✎",
+            width=34,
+            height=34,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            command=self._abrir_editar_sv,
+        )
+        self.btn_editar_top.grid(row=0, column=1, padx=(0, 6), pady=10)
+
+        ctk.CTkButton(
+            top,
+            text="📁",
+            width=34,
+            height=34,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            command=self._abrir_carpeta_sv,
+        ).grid(row=0, column=2, padx=(0, 10), pady=10)
 
         self.lbl_estado = ctk.CTkLabel(
-            top, text="● Apagado", text_color="#ef4444", font=ctk.CTkFont(weight="bold")
+            top,
+            text="● Apagado",
+            text_color="#ef4444",
+            fg_color="#1f1f1f",
+            corner_radius=10,
+            padx=10,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
         )
-        self.lbl_estado.pack(side="left", padx=8)
+        self.lbl_estado.grid(row=0, column=3, padx=4, pady=10)
 
         self.btn_iniciar = ctk.CTkButton(
-            top, text="▶ Iniciar", width=85, fg_color="#16a34a", hover_color="#15803d", command=self._lanzar_sv
+            top,
+            text="▶ Iniciar",
+            width=92,
+            height=36,
+            corner_radius=8,
+            fg_color="#16a34a",
+            hover_color="#15803d",
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            command=self._lanzar_sv,
         )
-        self.btn_iniciar.pack(side="left", padx=4)
+        self.btn_iniciar.grid(row=0, column=5, padx=(4, 6), pady=10)
 
         self.btn_reiniciar = ctk.CTkButton(
-            top, text="↻ Reiniciar", width=90, fg_color="#d97706", hover_color="#b45309", state="disabled", command=self.runner.reiniciar
+            top,
+            text="↻ Reiniciar",
+            width=96,
+            height=36,
+            corner_radius=8,
+            fg_color="#2f2f2f",
+            hover_color="#b45309",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            state="disabled",
+            command=self.runner.reiniciar,
         )
-        self.btn_reiniciar.pack(side="left", padx=4)
+        self.btn_reiniciar.grid(row=0, column=6, padx=4, pady=10)
 
         self.btn_apagar = ctk.CTkButton(
-            top, text="■ Apagar", width=85, fg_color="#dc2626", hover_color="#b91c1c", state="disabled", command=self.runner.detener
+            top,
+            text="■ Apagar",
+            width=92,
+            height=36,
+            corner_radius=8,
+            fg_color="#2f2f2f",
+            hover_color="#dc2626",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            state="disabled",
+            command=self.runner.detener,
         )
-        self.btn_apagar.pack(side="left", padx=4)
+        self.btn_apagar.grid(row=0, column=7, padx=(4, 12), pady=10)
+
+        # ---------------- FILA 2: Chips (qué es) ----------------
+        barra_chips = ctk.CTkFrame(f, fg_color="transparent")
+        barra_chips.pack(fill="x", padx=12, pady=(0, 6))
+        barra_chips.grid_columnconfigure(0, weight=1)
+
+        self.fila_chips = ctk.CTkFrame(barra_chips, fg_color="transparent")
+        self.fila_chips.grid(row=0, column=0, sticky="w")
 
         ctk.CTkButton(
-            top, text="↻ Lista", width=65, fg_color="gray35", command=self._refrescar_lista
-        ).pack(side="right", padx=(4, 10))
-
-        ctk.CTkButton(
-            top, text="Premium / NP", width=100, fg_color="gray35", command=self._alternar_premium
-        ).pack(side="right", padx=4)
-
-        # Franja compacta de información del servidor seleccionado
-        self.barra_info = ctk.CTkFrame(f, fg_color=("gray85", "gray17"))
-        self.barra_info.pack(fill="x", padx=8, pady=(0, 8))
-
-        self.lbl_info_sv = ctk.CTkLabel(
-            self.barra_info,
-            text="Seleccioná un servidor para ver sus detalles.",
-            font=ctk.CTkFont(size=12),
-            anchor="w",
-        )
-        self.lbl_info_sv.pack(side="left", padx=12, pady=6)
-
-        ctk.CTkButton(
-            self.barra_info,
-            text="Ver detalles / Mods",
-            width=135,
+            barra_chips,
+            text="Detalles / Mods",
+            width=120,
             height=26,
-            font=ctk.CTkFont(size=11),
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color="#3a3a3a",
+            hover_color="#333333",
+            text_color="#e5e7eb",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._abrir_detalles_sv,
-        ).pack(side="right", padx=(4, 10), pady=5)
+        ).grid(row=0, column=1, sticky="e")
 
-        ctk.CTkButton(
-            self.barra_info,
-            text="Abrir carpeta",
-            width=100,
-            height=26,
-            font=ctk.CTkFont(size=11),
-            fg_color="gray35",
-            command=self._abrir_carpeta_sv,
-        ).pack(side="right", padx=4, pady=5)
+        # ---------------- FILA 3: Píldoras de conexión (IPs) ----------------
+        self.fila_ips = ctk.CTkFrame(f, fg_color="transparent")
+        self.fila_ips.pack(fill="x", padx=12, pady=(0, 8))
 
-        ctk.CTkButton(
-            self.barra_info,
-            text="Editar",
-            width=75,
-            height=26,
-            font=ctk.CTkFont(size=11),
-            fg_color="gray35",
-            command=self._abrir_editar_sv,
-        ).pack(side="right", padx=4, pady=5)
+        # Compatibilidad con atributos previos si alguna función los consulta
+        self._direccion_actual = ""
+        self._bedrock_actual = ""
 
-        # Cuerpo en 2 columnas
+        # ---------------- CUERPO EN 2 COLUMNAS ----------------
         cuerpo = ctk.CTkFrame(f, fg_color="transparent")
-        cuerpo.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-        cuerpo.grid_columnconfigure(0, weight=7)
-        cuerpo.grid_columnconfigure(1, weight=3)
+        cuerpo.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        cuerpo.grid_columnconfigure(0, weight=3)
+        cuerpo.grid_columnconfigure(1, weight=1, minsize=310)
         cuerpo.grid_rowconfigure(0, weight=1)
 
-        # Columna izquierda: consola en vivo
-        col_consola = ctk.CTkFrame(cuerpo)
-        col_consola.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-
-        self.consola_box = ctk.CTkTextbox(
-            col_consola, font=ctk.CTkFont(family="Consolas", size=12), state="disabled"
+        # ---- Columna izquierda: Consola en vivo ----
+        col_consola = ctk.CTkFrame(
+            cuerpo, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=12
         )
-        self.consola_box.pack(fill="both", expand=True, padx=8, pady=(8, 6))
+        col_consola.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
-        barra_cmd = ctk.CTkFrame(col_consola, fg_color="transparent")
-        barra_cmd.pack(fill="x", padx=8, pady=(0, 8))
-
-        self.entry_cmd = ctk.CTkEntry(barra_cmd, placeholder_text="Escribí un comando (ej. say Hola, op TuNombre)...")
-        self.entry_cmd.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.entry_cmd.bind("<Return>", lambda e: self._enviar_cmd_desde_input())
-
-        ctk.CTkButton(barra_cmd, text="Enviar", width=80, command=self._enviar_cmd_desde_input).pack(side="right")
-
-        # Columna derecha: acciones rápidas
-        col_acciones = ctk.CTkFrame(cuerpo)
-        col_acciones.grid(row=0, column=1, sticky="nsew")
+        header_consola = ctk.CTkFrame(col_consola, fg_color="transparent")
+        header_consola.pack(fill="x", padx=12, pady=(10, 6))
 
         ctk.CTkLabel(
-            col_acciones, text="Acciones del mundo", font=ctk.CTkFont(size=14, weight="bold")
-        ).pack(pady=(12, 8))
-
-        acciones = [
-            ("☀ Hacer de día", "time set day"),
-            ("🌙 Hacer de noche", "time set night"),
-            ("🌤 Clima despejado", "weather clear"),
-            ("💾 Guardar mundo", "save-all"),
-        ]
-        for texto, cmd in acciones:
-            ctk.CTkButton(
-                col_acciones,
-                text=texto,
-                height=34,
-                command=lambda c=cmd: self.runner.enviar_comando(c),
-            ).pack(fill="x", padx=12, pady=4)
+            header_consola,
+            text="CONSOLA",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(family="Segoe UI Semibold", size=12),
+        ).pack(side="left")
 
         ctk.CTkButton(
-            col_acciones,
-            text="Limpiar consola",
-            height=28,
-            fg_color="gray35",
+            header_consola,
+            text="Limpiar",
+            width=68,
+            height=24,
+            corner_radius=6,
+            fg_color="transparent",
+            border_width=1,
+            border_color="#3a3a3a",
+            hover_color="#333333",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             command=self._limpiar_consola,
-        ).pack(fill="x", padx=12, pady=(16, 4))
+        ).pack(side="right")
 
-        
+        self.consola_box = ctk.CTkTextbox(
+            col_consola,
+            fg_color="#1a1a1a",
+            border_width=1,
+            border_color="#3a3a3a",
+            corner_radius=8,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            state="disabled",
+        )
+        self.consola_box.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        barra_cmd = ctk.CTkFrame(col_consola, fg_color="transparent")
+        barra_cmd.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.entry_cmd = ctk.CTkEntry(
+            barra_cmd,
+            height=34,
+            corner_radius=8,
+            placeholder_text="Escribí un comando (ej. say Hola, op TuNombre)...",
+        )
+        self.entry_cmd.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.entry_cmd.bind("<Return>", lambda e: self._enviar_cmd_desde_input())
+
+        ctk.CTkButton(
+            barra_cmd,
+            text="Enviar",
+            width=80,
+            height=34,
+            corner_radius=8,
+            fg_color="#1f6aa5",
+            hover_color="#2578b8",
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            command=self._enviar_cmd_desde_input,
+        ).pack(side="right")
+
+        # ---- Columna derecha: Mundo, Datos y Jugadores ----
+        col_derecha = ctk.CTkFrame(cuerpo, fg_color="transparent")
+        col_derecha.grid(row=0, column=1, sticky="nsew")
+        col_derecha.grid_columnconfigure(0, weight=1)
+        col_derecha.grid_rowconfigure(2, weight=1)
+
+        # Tarjeta MUNDO
+        card_mundo = ctk.CTkFrame(
+            col_derecha, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=12
+        )
+        card_mundo.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        ctk.CTkLabel(
+            card_mundo,
+            text="MUNDO",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(family="Segoe UI Semibold", size=12),
+        ).pack(anchor="w", padx=12, pady=(10, 6))
+
+        fila_mundo = ctk.CTkFrame(card_mundo, fg_color="transparent")
+        fila_mundo.pack(fill="x", padx=12, pady=(0, 12))
+        fila_mundo.grid_columnconfigure((0, 1, 2), weight=1)
+
+        self.btn_dia = ctk.CTkButton(
+            fila_mundo,
+            text="Día",
+            height=32,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=lambda: self.runner.enviar_comando("time set day"),
+        )
+        self.btn_dia.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        self.btn_noche = ctk.CTkButton(
+            fila_mundo,
+            text="Noche",
+            height=32,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=lambda: self.runner.enviar_comando("time set night"),
+        )
+        self.btn_noche.grid(row=0, column=1, padx=4, sticky="ew")
+
+        self.btn_despejado = ctk.CTkButton(
+            fila_mundo,
+            text="Despejado",
+            height=32,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=lambda: self.runner.enviar_comando("weather clear"),
+        )
+        self.btn_despejado.grid(row=0, column=2, padx=(4, 0), sticky="ew")
+
+        # Tarjeta DATOS
+        card_datos = ctk.CTkFrame(
+            col_derecha, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=12
+        )
+        card_datos.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+
+        ctk.CTkLabel(
+            card_datos,
+            text="DATOS",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(family="Segoe UI Semibold", size=12),
+        ).pack(anchor="w", padx=12, pady=(10, 6))
+
+        fila_datos = ctk.CTkFrame(card_datos, fg_color="transparent")
+        fila_datos.pack(fill="x", padx=12, pady=(0, 12))
+        fila_datos.grid_columnconfigure((0, 1), weight=1)
+
+        self.btn_guardar = ctk.CTkButton(
+            fila_datos,
+            text="Guardar",
+            height=32,
+            corner_radius=8,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            text_color_disabled="#6b7280",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=lambda: self.runner.enviar_comando("save-all"),
+        )
+        self.btn_guardar.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            fila_datos,
+            text="Backup",
+            height=32,
+            corner_radius=8,
+            fg_color="#1f6aa5",
+            hover_color="#2578b8",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._accion_backup,
+        ).grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        # Tarjeta JUGADORES
+        card_jugadores = ctk.CTkFrame(
+            col_derecha, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=12
+        )
+        card_jugadores.grid(row=2, column=0, sticky="nsew")
+
+        header_jug = ctk.CTkFrame(card_jugadores, fg_color="transparent")
+        header_jug.pack(fill="x", padx=12, pady=(10, 6))
+
+        ctk.CTkLabel(
+            header_jug,
+            text="JUGADORES",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(family="Segoe UI Semibold", size=12),
+        ).pack(side="left")
 
         self.lbl_jugadores = ctk.CTkLabel(
-            col_acciones, text="Jugadores (0)", font=ctk.CTkFont(size=14, weight="bold")
+            header_jug,
+            text="0",
+            fg_color="#333333",
+            text_color="#e5e7eb",
+            corner_radius=10,
+            padx=8,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
-        self.lbl_jugadores.pack(pady=(14, 4))
+        self.lbl_jugadores.pack(side="right")
 
-        self.frame_jugadores = ctk.CTkScrollableFrame(col_acciones, height=180)
-        self.frame_jugadores.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.frame_jugadores = ctk.CTkScrollableFrame(
+            card_jugadores,
+            fg_color="#1f1f1f",
+            scrollbar_button_color="#2b2b2b",
+            scrollbar_button_hover_color="#3a3a3a",
+            corner_radius=8,
+        )
+        self.frame_jugadores.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
         self._renderizar_jugadores([])
-        
         self._refrescar_lista()
 
-    def _actualizar_estado_sv(self, activo: bool):
-        if activo:
+    def _actualizar_estado_sv(self, estado: str):
+        if estado == "starting":
+            self.lbl_estado.configure(text="● Iniciando...", text_color="#eab308")
+            self.btn_iniciar.configure(state="disabled", fg_color="gray30")
+            self.btn_reiniciar.configure(state="normal", fg_color="#d97706")
+            self.btn_apagar.configure(state="normal", fg_color="#dc2626")
+            self.combo_servers.configure(state="disabled")
+        elif estado == "online":
             self.lbl_estado.configure(text="● En línea", text_color="#22c55e")
-            self.btn_iniciar.configure(state="disabled")
-            self.btn_reiniciar.configure(state="normal")
-            self.btn_apagar.configure(state="normal")
+            self.btn_iniciar.configure(state="disabled", fg_color="gray30")
+            self.btn_reiniciar.configure(state="normal", fg_color="#d97706")
+            self.btn_apagar.configure(state="normal", fg_color="#dc2626")
             self.combo_servers.configure(state="disabled")
         else:
             self.lbl_estado.configure(text="● Apagado", text_color="#ef4444")
-            self.btn_iniciar.configure(state="normal")
-            self.btn_reiniciar.configure(state="disabled")
-            self.btn_apagar.configure(state="disabled")
+            self.btn_iniciar.configure(state="normal", fg_color="#16a34a")
+            self.btn_reiniciar.configure(state="disabled", fg_color="gray30")
+            self.btn_apagar.configure(state="disabled", fg_color="gray30")
             self.combo_servers.configure(state="normal")
 
     def _enviar_cmd_desde_input(self):
@@ -603,7 +934,7 @@ class MCServerGUI(ctk.CTk):
 
     def _refrescar_lista(self, seleccionar: str | None = None):
         objetivo = seleccionar if seleccionar is not None else self.combo_servers.get()
-        carpeta = Path("servers")
+        carpeta = SERVERS_DIR
         if not carpeta.exists():
             self.combo_servers.configure(values=["(ninguno)"])
             self.combo_servers.set("(ninguno)")
@@ -622,39 +953,18 @@ class MCServerGUI(ctk.CTk):
         nombre = self.combo_servers.get()
         if nombre == "(ninguno)":
             return
-        self.runner.iniciar(Path("servers") / nombre)
+        self.runner.iniciar(SERVERS_DIR / nombre)
 
-    def _alternar_premium(self):
-        nombre = self.combo_servers.get()
-        if nombre == "(ninguno)":
-            return
-        props_path = Path("servers") / nombre / "server.properties"
-        if not props_path.exists():
-            return
-        lineas = props_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        nuevo = "false"
-        encontrado = False
-        for i, linea in enumerate(lineas):
-            if linea.strip().startswith("online-mode="):
-                actual = linea.split("=", 1)[1].strip().lower()
-                nuevo = "false" if actual == "true" else "true"
-                lineas[i] = f"online-mode={nuevo}"
-                encontrado = True
-                break
-        if not encontrado:
-            lineas.append(f"online-mode={nuevo}")
-        props_path.write_text("\n".join(lineas) + "\n", encoding="utf-8")
-        estado = "Premium" if nuevo == "true" else "No Premium"
-        self.log_consola(f"[✓] '{nombre}' cambiado a modo {estado} (online-mode={nuevo}).")
-        self._actualizar_info_sv()
-        if self.runner.esta_corriendo():
-            messagebox.showinfo(
-                "Reinicio requerido",
-                "El servidor está encendido. Reinicialo para aplicar el cambio de modo Premium / No Premium.",
-            )
+    def _obtener_ip_local(self) -> str:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+        except Exception:
+            return "127.0.0.1"
 
     def _obtener_info_sv(self, nombre: str) -> dict:
-        carpeta = Path("servers") / nombre
+        carpeta = SERVERS_DIR / nombre
         info = {
             "nombre": nombre,
             "version": "?",
@@ -662,6 +972,9 @@ class MCServerGUI(ctk.CTk):
             "ram": "?",
             "online_mode": "?",
             "crossplay": False,
+            "direccion": "",
+            "direccion_bedrock": "",
+            "puerto_bedrock": "",
             "mods": [],
             "plugins": [],
         }
@@ -675,6 +988,9 @@ class MCServerGUI(ctk.CTk):
                 info["motor"] = datos.get("motor", "?")
                 info["ram"] = datos.get("ram", "?")
                 info["crossplay"] = bool(datos.get("crossplay", False))
+                info["direccion"] = str(datos.get("direccion", "")).strip()
+                info["direccion_bedrock"] = str(datos.get("direccion_bedrock", "")).strip()
+                info["puerto_bedrock"] = str(datos.get("puerto_bedrock", "")).strip()
             except Exception:
                 pass
 
@@ -713,30 +1029,222 @@ class MCServerGUI(ctk.CTk):
         if not info["crossplay"] and "Geyser-Spigot.jar" in info["plugins"]:
             info["crossplay"] = True
 
+        if info["crossplay"] and not info["puerto_bedrock"]:
+            info["puerto_bedrock"] = "19132"
+
         return info
 
+    def _copiar_ip_sv(self):
+        direccion = self._direccion_actual
+        if not direccion:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(direccion)
+        self.btn_copiar_ip.configure(text="✓ Copiado")
+        self.log_consola(f"[✓] Dirección copiada al portapapeles: {direccion}")
+        self.after(
+            1500,
+            lambda: self.btn_copiar_ip.configure(text="Copiar IP")
+            if self.winfo_exists()
+            else None,
+        )
+
+    def _crear_backup(self, nombre_sv: str) -> Path | None:
+        carpeta_sv = SERVERS_DIR / nombre_sv
+        if not carpeta_sv.exists():
+            return None
+
+        props = self._leer_properties(carpeta_sv / "server.properties")
+        level_name = props.get("level-name", "world") or "world"
+        candidatas = [level_name, f"{level_name}_nether", f"{level_name}_the_end"]
+        carpetas_mundo = [carpeta_sv / c for c in candidatas if (carpeta_sv / c).is_dir()]
+        if not carpetas_mundo:
+            return None
+
+        destino_dir = BACKUPS_DIR / nombre_sv
+        destino_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        destino_zip = destino_dir / f"{timestamp}.zip"
+
+        try:
+            with zipfile.ZipFile(destino_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                for carpeta_m in carpetas_mundo:
+                    for archivo in carpeta_m.rglob("*"):
+                        if archivo.is_file():
+                            zf.write(archivo, archivo.relative_to(carpeta_sv))
+        except Exception:
+            if destino_zip.exists():
+                destino_zip.unlink(missing_ok=True)
+            raise
+
+        zips = sorted(destino_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime)
+        while len(zips) > 5:
+            viejo = zips.pop(0)
+            viejo.unlink(missing_ok=True)
+
+        return destino_zip
+
+    def _accion_backup(self):
+        nombre = self.combo_servers.get()
+        if not nombre or nombre == "(ninguno)":
+            return
+        if self.runner.esta_corriendo():
+            messagebox.showwarning(
+                "Servidor encendido",
+                "Apagá el servidor primero para hacer un backup seguro del mundo.",
+            )
+            return
+
+        def _worker():
+            self._safe_after(lambda: self.log_consola(f"[+] Creando backup de '{nombre}'..."))
+            try:
+                ruta_zip = self._crear_backup(nombre)
+                if ruta_zip:
+                    self._safe_after(
+                        lambda r=ruta_zip: self.log_consola(f"[✓] Backup guardado: backups/{nombre}/{r.name}")
+                    )
+                else:
+                    self._safe_after(
+                        lambda: self.log_consola(f"[!] No se encontraron carpetas de mundo en '{nombre}'.")
+                    )
+            except Exception as e:
+                self._safe_after(lambda err=e: self.log_consola(f"[X] Error al crear backup: {err}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _copiar_bedrock_sv(self):
+        if not self._bedrock_actual:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self._bedrock_actual)
+        self.btn_copiar_bedrock.configure(text="✓ Copiado")
+        self.log_consola(f"[✓] Copiado al portapapeles (Bedrock): {self._bedrock_actual}")
+        self.after(
+            1500,
+            lambda: self.btn_copiar_bedrock.configure(text=self._texto_btn_bedrock)
+            if self.winfo_exists()
+            else None,
+        )
+
+    def _crear_chip(self, parent, texto: str, click_cmd=None):
+        if click_cmd:
+            return ctk.CTkButton(
+                parent,
+                text=texto,
+                height=24,
+                width=0,
+                corner_radius=10,
+                fg_color="#333333",
+                hover_color="#3d3d3d",
+                font=ctk.CTkFont(family="Segoe UI", size=12),
+                command=click_cmd,
+            )
+        return ctk.CTkLabel(
+            parent,
+            text=texto,
+            height=24,
+            corner_radius=10,
+            fg_color="#333333",
+            text_color="#e5e7eb",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            padx=10,
+        )
+
+    def _crear_pildora_ip(self, parent, etiqueta: str, direccion: str):
+        pill = ctk.CTkFrame(
+            parent, fg_color="#2b2b2b", border_width=1, border_color="#3a3a3a", corner_radius=8
+        )
+        ctk.CTkLabel(
+            pill, text=etiqueta, text_color="#9ca3af", font=ctk.CTkFont(family="Segoe UI", size=12)
+        ).pack(side="left", padx=(10, 6), pady=4)
+        ctk.CTkLabel(
+            pill, text=direccion, text_color="#e5e7eb", font=ctk.CTkFont(family="Consolas", size=12)
+        ).pack(side="left", padx=(0, 8), pady=4)
+
+        btn = ctk.CTkButton(
+            pill,
+            text="⧉",
+            width=28,
+            height=24,
+            corner_radius=6,
+            fg_color="#333333",
+            hover_color="#3d3d3d",
+            font=ctk.CTkFont(size=12),
+        )
+        btn.pack(side="left", padx=(0, 6), pady=4)
+
+        def _copiar():
+            self.clipboard_clear()
+            self.clipboard_append(direccion)
+            btn.configure(text="✓ Copiado", width=76, fg_color="#16a34a")
+            self.log_consola(f"[✓] Copiado al portapapeles ({etiqueta}): {direccion}")
+            self.after(
+                1500,
+                lambda: btn.configure(text="⧉", width=28, fg_color="#333333")
+                if self.winfo_exists()
+                else None,
+            )
+
+        btn.configure(command=_copiar)
+        return pill
+
     def _actualizar_info_sv(self):
+        for w in self.fila_chips.winfo_children():
+            w.destroy()
+        for w in self.fila_ips.winfo_children():
+            w.destroy()
+
         nombre = self.combo_servers.get()
         if nombre == "(ninguno)":
-            self.lbl_info_sv.configure(text="No hay servidores creados.")
+            self._crear_chip(self.fila_chips, "No hay servidores creados").pack(side="left")
+            self._direccion_actual = ""
+            self._bedrock_actual = ""
             return
 
         info = self._obtener_info_sv(nombre)
-        motor_txt = info["motor"].capitalize()
-        partes = [
-            f"Versión: {info['version']}",
-            f"Motor: {motor_txt}",
-            f"RAM: {info['ram']}",
-            f"Modo: {info['online_mode']}",
+        chips = [
+            info["version"],
+            info["motor"].capitalize(),
+            info["ram"],
+            info["online_mode"],
         ]
         if info["crossplay"]:
-            partes.append("Crossplay: Sí")
-        if info["mods"]:
-            partes.append(f"Mods: {len(info['mods'])}")
-        elif info["plugins"]:
-            partes.append(f"Plugins: {len(info['plugins'])}")
+            chips.append("Crossplay")
 
-        self.lbl_info_sv.configure(text="   |   ".join(partes))
+        for texto in chips:
+            self._crear_chip(self.fila_chips, texto).pack(side="left", padx=(0, 6))
+
+        if info["mods"]:
+            self._crear_chip(
+                self.fila_chips, f"{len(info['mods'])} mods ›", click_cmd=self._abrir_detalles_sv
+            ).pack(side="left", padx=(0, 6))
+        elif info["plugins"]:
+            self._crear_chip(
+                self.fila_chips, f"{len(info['plugins'])} plugins ›", click_cmd=self._abrir_detalles_sv
+            ).pack(side="left", padx=(0, 6))
+
+        # Píldoras de IP
+        ip_mostrar = info["direccion"] or f"{self._obtener_ip_local()}:25565"
+        etiqueta_java = "Java · Público" if info["direccion"] else "Java · LAN"
+        self._direccion_actual = ip_mostrar
+        self._crear_pildora_ip(self.fila_ips, etiqueta_java, ip_mostrar).pack(
+            side="left", padx=(0, 8)
+        )
+
+        if info["crossplay"]:
+            ip_bedrock = info["direccion_bedrock"] or info["direccion"] or self._obtener_ip_local()
+            puerto_bedrock = info["puerto_bedrock"] or "19132"
+            etiqueta_bd = (
+                "Bedrock · Público"
+                if (info["direccion_bedrock"] or info["direccion"])
+                else "Bedrock · LAN"
+            )
+            self._bedrock_actual = f"{ip_bedrock}:{puerto_bedrock}"
+            self._crear_pildora_ip(self.fila_ips, etiqueta_bd, self._bedrock_actual).pack(
+                side="left", padx=(0, 8)
+            )
+        else:
+            self._bedrock_actual = ""
 
     def _abrir_carpeta_sv(self, nombre: str | None = None):
         if nombre is None:
@@ -744,7 +1252,7 @@ class MCServerGUI(ctk.CTk):
         if not nombre or nombre == "(ninguno)":
             return
 
-        carpeta = (Path("servers") / nombre).resolve()
+        carpeta = (SERVERS_DIR / nombre).resolve()
         if not carpeta.exists():
             messagebox.showwarning("Error", f"No se encontró la carpeta:\n{carpeta}")
             return
@@ -776,11 +1284,19 @@ class MCServerGUI(ctk.CTk):
         ctk.CTkLabel(ventana, text=resumen, text_color="gray80").pack(pady=(0, 10))
 
         # Lista de mods o plugins
+        es_vanilla = info["motor"].lower() == "vanilla"
         es_plugins = info["motor"].lower() in ("paper", "spigot") or (
             len(info["plugins"]) > 0 and len(info["mods"]) == 0
         )
-        titulo_lista = f"Plugins ({len(info['plugins'])})" if es_plugins else f"Mods ({len(info['mods'])})"
-        items = info["plugins"] if es_plugins else info["mods"]
+        if es_vanilla:
+            titulo_lista = "Sin mods (Vanilla)"
+            items = []
+        elif es_plugins:
+            titulo_lista = f"Plugins ({len(info['plugins'])})"
+            items = info["plugins"]
+        else:
+            titulo_lista = f"Mods ({len(info['mods'])})"
+            items = info["mods"]
 
         ctk.CTkLabel(
             ventana, text=titulo_lista, font=ctk.CTkFont(size=14, weight="bold")
@@ -844,7 +1360,7 @@ class MCServerGUI(ctk.CTk):
             )
             return
 
-        carpeta = Path("servers") / nombre
+        carpeta = SERVERS_DIR / nombre
         if not carpeta.exists():
             messagebox.showwarning("Error", f"No se encontró la carpeta del servidor '{nombre}'.")
             self._refrescar_lista()
@@ -856,7 +1372,7 @@ class MCServerGUI(ctk.CTk):
 
         ventana = ctk.CTkToplevel(self)
         ventana.title(f"Editar servidor - {nombre}")
-        ventana.geometry("440x520")
+        ventana.geometry("440x685" if info["crossplay"] else "440x610")
         ventana.grab_set()
 
         estado = {"nombre": nombre}
@@ -900,8 +1416,8 @@ class MCServerGUI(ctk.CTk):
                     parent=ventana,
                 )
                 return
-            origen = Path("servers") / actual
-            destino = Path("servers") / nuevo
+            origen = SERVERS_DIR / actual
+            destino = SERVERS_DIR / nuevo
             if not origen.exists():
                 messagebox.showerror("Error", f"No se encontró '{actual}'.", parent=ventana)
                 return
@@ -919,30 +1435,38 @@ class MCServerGUI(ctk.CTk):
                 messagebox.showerror("Error al renombrar", str(e), parent=ventana)
                 return
 
-            # Actualizar server_info.json si existe
             json_path = destino / "server_info.json"
+            datos = None
             if json_path.exists():
                 try:
                     datos = json.loads(json_path.read_text(encoding="utf-8"))
-                    datos["nombre"] = nuevo
-                    json_path.write_text(
-                        json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
-                    )
                 except Exception:
-                    pass
-
-            # Actualizar title en iniciar.bat
-            bat_path = destino / "iniciar.bat"
-            if bat_path.exists():
-                try:
-                    lineas_bat = bat_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    for idx, linea in enumerate(lineas_bat):
-                        if linea.strip().lower().startswith("title servidor mc - "):
-                            lineas_bat[idx] = f"title Servidor MC - {nuevo}"
-                            break
-                    bat_path.write_text("\n".join(lineas_bat), encoding="utf-8")
-                except Exception:
-                    pass
+                    datos = None
+            if datos is None:
+                info_actual = self._obtener_info_sv(nuevo)
+                bat_actual = destino / "iniciar.bat"
+                usa_playit = (
+                    "playit.exe" in bat_actual.read_text(encoding="utf-8", errors="ignore").lower()
+                    if bat_actual.exists()
+                    else False
+                )
+                datos = {
+                    "nombre": nuevo,
+                    "version": info_actual["version"],
+                    "motor": info_actual["motor"],
+                    "ram": info_actual["ram"] if info_actual["ram"] != "?" else "2G",
+                    "playit": usa_playit,
+                    "crossplay": info_actual["crossplay"],
+                }
+            else:
+                datos["nombre"] = nuevo
+            try:
+                json_path.write_text(
+                    json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                self._generar_bat(destino, datos)
+            except Exception as e:
+                messagebox.showerror("Error al regenerar iniciar.bat", str(e), parent=ventana)
 
             estado["nombre"] = nuevo
             ventana.title(f"Editar servidor - {nuevo}")
@@ -993,16 +1517,42 @@ class MCServerGUI(ctk.CTk):
         combo_dif.set(dif_actual)
         combo_dif.grid(row=3, column=1, sticky="ew", pady=6)
 
+        label_dir = "Dirección pública (Java):" if info["crossplay"] else "Dirección pública:"
+        ctk.CTkLabel(grid, text=label_dir).grid(row=4, column=0, sticky="w", pady=6, padx=(0, 10))
+        entry_direccion = ctk.CTkEntry(grid, placeholder_text="ej. abc.gl.joinmc.link (opcional)")
+        if info["direccion"]:
+            entry_direccion.insert(0, info["direccion"])
+        entry_direccion.grid(row=4, column=1, sticky="ew", pady=6)
+
+        entry_dir_bedrock = None
+        entry_puerto_bedrock = None
+        if info["crossplay"]:
+            ctk.CTkLabel(grid, text="Dirección Bedrock:").grid(row=5, column=0, sticky="w", pady=6, padx=(0, 10))
+            entry_dir_bedrock = ctk.CTkEntry(grid, placeholder_text="opcional si es igual a Java")
+            if info["direccion_bedrock"]:
+                entry_dir_bedrock.insert(0, info["direccion_bedrock"])
+            entry_dir_bedrock.grid(row=5, column=1, sticky="ew", pady=6)
+
+            ctk.CTkLabel(grid, text="Puerto Bedrock:").grid(row=6, column=0, sticky="w", pady=6, padx=(0, 10))
+            entry_puerto_bedrock = ctk.CTkEntry(grid, placeholder_text="19132")
+            entry_puerto_bedrock.insert(0, info["puerto_bedrock"] or "19132")
+            entry_puerto_bedrock.grid(row=6, column=1, sticky="ew", pady=6)
+
         var_prem = ctk.BooleanVar(value=props.get("online-mode", "false").lower() == "true")
         ctk.CTkCheckBox(
             sec_cfg, text="Solo usuarios Premium (online-mode=true)", variable=var_prem
-        ).pack(anchor="w", padx=12, pady=(8, 10))
+        ).pack(anchor="w", padx=12, pady=(8, 4))
+
+        var_wl = ctk.BooleanVar(value=props.get("white-list", "false").lower() == "true")
+        ctk.CTkCheckBox(
+            sec_cfg, text="Whitelist activa (white-list)", variable=var_wl
+        ).pack(anchor="w", padx=12, pady=(4, 10))
 
         def _guardar():
             if not _verificar_apagado():
                 return
             actual = estado["nombre"]
-            carp = Path("servers") / actual
+            carp = SERVERS_DIR / actual
             if not carp.exists():
                 messagebox.showerror("Error", f"No se encontró '{actual}'.", parent=ventana)
                 return
@@ -1019,10 +1569,15 @@ class MCServerGUI(ctk.CTk):
             nueva_ram = combo_ram.get()
             nuevo_motd = entry_motd.get().strip()
             nueva_dif = combo_dif.get()
+            nueva_direccion = entry_direccion.get().strip()
+            nueva_dir_bedrock = entry_dir_bedrock.get().strip() if entry_dir_bedrock else ""
+            nuevo_puerto_bedrock = (
+                (entry_puerto_bedrock.get().strip() or "19132") if entry_puerto_bedrock else ""
+            )
             nuevo_online = "true" if var_prem.get() else "false"
+            nueva_wl = "true" if var_wl.get() else "false"
 
             try:
-                # 1. Actualizar server.properties
                 self._actualizar_properties(
                     carp / "server.properties",
                     {
@@ -1030,35 +1585,47 @@ class MCServerGUI(ctk.CTk):
                         "max-players": max_txt,
                         "difficulty": nueva_dif,
                         "online-mode": nuevo_online,
+                        "white-list": nueva_wl,
+                        "enforce-whitelist": nueva_wl,
                     },
                 )
 
-                # 2. Actualizar -Xms / -Xmx en iniciar.bat
-                bat_path = carp / "iniciar.bat"
-                if bat_path.exists():
-                    lineas_bat = bat_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    for idx, linea in enumerate(lineas_bat):
-                        l_low = linea.strip().lower()
-                        if l_low.startswith(("rem ", "rem\t", "::", "echo ", "echo.")) or l_low in ("rem", "echo"):
-                            continue
-                        if "-jar" in linea and "server.jar" in linea:
-                            linea = re.sub(r"-Xms\S+", f"-Xms{nueva_ram}", linea)
-                            linea = re.sub(r"-Xmx\S+", f"-Xmx{nueva_ram}", linea)
-                            lineas_bat[idx] = linea
-                            break
-                    bat_path.write_text("\n".join(lineas_bat), encoding="utf-8")
-
-                # 3. Actualizar server_info.json si existe
                 json_path = carp / "server_info.json"
+                datos = None
                 if json_path.exists():
                     try:
                         datos = json.loads(json_path.read_text(encoding="utf-8"))
-                        datos["ram"] = nueva_ram
-                        json_path.write_text(
-                            json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
-                        )
                     except Exception:
-                        pass
+                        datos = None
+                if datos is None:
+                    info_actual = self._obtener_info_sv(actual)
+                    bat_actual = carp / "iniciar.bat"
+                    usa_playit = (
+                        "playit.exe" in bat_actual.read_text(encoding="utf-8", errors="ignore").lower()
+                        if bat_actual.exists()
+                        else False
+                    )
+                    datos = {
+                        "nombre": actual,
+                        "version": info_actual["version"],
+                        "motor": info_actual["motor"],
+                        "ram": nueva_ram,
+                        "playit": usa_playit,
+                        "crossplay": info_actual["crossplay"],
+                        "direccion": nueva_direccion,
+                    }
+                else:
+                    datos["ram"] = nueva_ram
+                    datos["direccion"] = nueva_direccion
+
+                if info["crossplay"]:
+                    datos["direccion_bedrock"] = nueva_dir_bedrock
+                    datos["puerto_bedrock"] = nuevo_puerto_bedrock
+
+                json_path.write_text(
+                    json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                self._generar_bat(carp, datos)
             except Exception as e:
                 messagebox.showerror("Error al guardar", str(e), parent=ventana)
                 return
@@ -1079,16 +1646,31 @@ class MCServerGUI(ctk.CTk):
             if not _verificar_apagado():
                 return
             actual = estado["nombre"]
-            carp = Path("servers") / actual
+            carp = SERVERS_DIR / actual
             if not messagebox.askyesno(
                 "Eliminar servidor",
-                f"¿Seguro que querés eliminar '{actual}'?\n\nSe borrará toda la carpeta y el mundo para siempre. Esta acción es irreversible.",
+                f"¿Seguro que querés eliminar '{actual}'?\n\n"
+                f"Se guardará un backup automático del mundo en backups/{actual}/ antes de borrar la carpeta definitivamente.",
                 icon="warning",
                 parent=ventana,
             ):
                 return
             try:
                 if carp.exists():
+                    try:
+                        ruta_bk = self._crear_backup(actual)
+                        if ruta_bk:
+                            self.log_consola(
+                                f"[✓] Backup automático guardado antes de eliminar: backups/{actual}/{ruta_bk.name}"
+                            )
+                    except Exception as e_bk:
+                        if not messagebox.askyesno(
+                            "Error en backup automático",
+                            f"No se pudo crear el backup previo:\n{e_bk}\n\n¿Eliminar el servidor igualmente?",
+                            icon="warning",
+                            parent=ventana,
+                        ):
+                            return
                     shutil.rmtree(carp)
             except Exception as e:
                 messagebox.showerror("Error al eliminar", str(e), parent=ventana)
