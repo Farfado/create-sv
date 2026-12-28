@@ -21,3 +21,5 @@ env/
 Thumbs.db
 desktop.ini
 bot_config.json
+estado_runtime.json
+bot_runtime.json

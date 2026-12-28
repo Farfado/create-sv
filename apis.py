@@ -134,7 +134,11 @@ def descargar_desde_modrinth(
         estables = [v for v in versiones if v.get("version_type") == "release"]
         elegida = estables[0] if estables else versiones[0]
 
-        archivo = elegida["files"][0]
+        files = elegida.get("files") or []
+        if not files:
+            emit(f"[!] '{slug}' no tiene archivos descargables para {loader} {version_mc}.")
+            return False
+        archivo = next((f for f in files if f.get("primary")), files[0])
         download_url = archivo["url"]
         nombre_archivo = archivo["filename"]
 
@@ -232,3 +236,155 @@ def obtener_versiones_minecraft() -> list[str]:
     except Exception:
         # Lista de respaldo por si no hay internet al abrir la app
         return ["1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.17.1", "1.16.5"]
+
+def _parse_ver(v: str) -> tuple:
+    """Convierte '1.21.4' o '26.3' en tupla numérica para comparar versiones."""
+    partes = []
+    for p in v.split("."):
+        num = "".join(ch for ch in p if ch.isdigit())
+        if num:
+            partes.append(int(num))
+    return tuple(partes) if partes else (0,)
+
+
+def obtener_mejor_version_crossplay() -> dict:
+    """
+    Devuelve la versión real de Minecraft Java más recomendable para Crossplay
+    (la última versión con builds ESTABLES en PaperMC v3) + info de GeyserMC.
+    """
+    headers = {"User-Agent": "create-sv/1.0 (https://github.com/Farfado/create-sv)"}
+    try:
+        # 1. Última versión del plugin GeyserMC (ej. 2.12.2)
+        r_geyser = requests.get(
+            "https://download.geysermc.org/v2/projects/geyser/versions/latest",
+            headers=headers,
+            timeout=8,
+        )
+        r_geyser.raise_for_status()
+        data_g = r_geyser.json()
+        ver_geyser = data_g.get("version", "")
+        builds_g = data_g.get("builds", [])
+
+        # 2. Consultar PaperMC API v3 para obtener versiones reales de Minecraft
+        r_paper = requests.get(
+            "https://fill.papermc.io/v3/projects/paper",
+            headers=headers,
+            timeout=8,
+        )
+        r_paper.raise_for_status()
+        data_p = r_paper.json()
+
+        # v3 devuelve un dict {"versions": {"1.21": ["1.21.4", ...], "26": ["26.3", ...]}}
+        versiones_dict = data_p.get("versions", {})
+        todas_versiones = []
+        if isinstance(versiones_dict, dict):
+            for lista in versiones_dict.values():
+                todas_versiones.extend(lista)
+        elif isinstance(versiones_dict, list):
+            todas_versiones = versiones_dict
+
+        # Ordenar explícitamente de mayor a menor (ej: 26.3, 1.21.4, ..., 1.7.10)
+        todas_versiones = sorted(
+            (v for v in todas_versiones if "-" not in v),
+            key=_parse_ver,
+            reverse=True,
+        )
+
+        # Tomar la más nueva con builds ESTABLES
+        ver_mc_estable = ""
+        for ver in todas_versiones:
+            r_b = requests.get(
+                f"https://fill.papermc.io/v3/projects/paper/versions/{ver}/builds",
+                headers=headers,
+                timeout=8,
+            )
+            if r_b.status_code != 200:
+                continue
+            builds_p = r_b.json()
+            if isinstance(builds_p, list) and any(
+                b.get("channel") == "STABLE" for b in builds_p
+            ):
+                ver_mc_estable = ver
+                break
+
+        # Fallback: la más nueva sin pre-release
+        if not ver_mc_estable and todas_versiones:
+            ver_mc_estable = todas_versiones[0]
+
+        return {
+            "ok": True,
+            "version_soportada": ver_mc_estable,
+            "version_geyser": ver_geyser,
+            "build": builds_g[-1] if builds_g else None,
+            "url_spigot": (
+                f"https://download.geysermc.org/v2/projects/geyser/versions/{ver_geyser}/builds/latest/downloads/spigot"
+                if ver_geyser else ""
+            ),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e), "version_soportada": "", "version_geyser": ""}
+
+
+def verificar_compatibilidad_crossplay(motor: str, version_elegida: str, info_geyser: dict | None = None) -> dict:
+    """
+    Devuelve el diagnóstico y recomendaciones para una combinación motor + versión con Crossplay.
+    """
+    if info_geyser is None:
+        info_geyser = obtener_mejor_version_crossplay()
+
+    if not info_geyser.get("ok") or not info_geyser.get("version_soportada"):
+        return {
+            "nivel": "warning",
+            "mensaje": "No se pudo consultar GeyserMC ahora. Verificá tu conexión.",
+            "requiere_viaversion": False,
+            "version_recomendada": version_elegida,
+        }
+
+    sop = info_geyser["version_soportada"]
+    motor_l = motor.lower()
+    v_el = _parse_ver(version_elegida)
+    v_sop = _parse_ver(sop)
+
+    # Caso ideal
+    if v_el == v_sop:
+        return {
+            "nivel": "ok",
+            "mensaje": f"✔ Compatible de forma nativa con GeyserMC ({sop}).",
+            "requiere_viaversion": False,
+            "version_recomendada": sop,
+        }
+
+    # Si eligió una versión más nueva que la que soporta Geyser
+    if v_el > v_sop:
+        return {
+            "nivel": "warning",
+            "mensaje": (
+                f"⚠ GeyserMC todavía no soporta {version_elegida}. "
+                f"Te recomendamos crear el server en {sop} (y usar ViaVersion si entran desde {version_elegida})."
+            ),
+            "requiere_viaversion": True,
+            "version_recomendada": sop,
+        }
+
+    # Si eligió una versión más vieja
+    if motor_l in ("paper", "spigot", "purpur"):
+        return {
+            "nivel": "info",
+            "mensaje": (
+                f"ℹ En {motor} {version_elegida} necesitarás instalar ViaVersion "
+                f"para que GeyserMC ({sop}) funcione correctamente."
+            ),
+            "requiere_viaversion": True,
+            "version_recomendada": sop,
+        }
+
+    # Fabric / NeoForge en versión vieja
+    return {
+        "nivel": "warning",
+        "mensaje": (
+            f"⚠ {motor} con mods y Crossplay solo tiene soporte oficial en {sop}. "
+            f"En {version_elegida} pueden fallar los clientes de Bedrock."
+        ),
+        "requiere_viaversion": False,
+        "version_recomendada": sop,
+    }

@@ -59,9 +59,9 @@ def instalar_java(version_objetivo: int, on_log=None) -> bool:
         21: "EclipseAdoptium.Temurin.21.JRE",
         25: "EclipseAdoptium.Temurin.25.JRE",
     }
-    pkg_id = paquetes.get(version_objetivo, "EclipseAdoptium.Temurin.25.JRE")
     pkg_id = paquetes.get(version_objetivo, "EclipseAdoptium.Temurin.21.JRE")
     emit(f"[+] Instalando Java {version_objetivo} ({pkg_id}) con winget...")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         res = subprocess.run(
             [
@@ -77,11 +77,16 @@ def instalar_java(version_objetivo: int, on_log=None) -> bool:
             capture_output=True,
             text=True,
             errors="replace",
+            timeout=300,
+            creationflags=flags,
         )
         if res.returncode == 0:
             emit(f"[✓] Java {version_objetivo} instalado correctamente.")
             return True
         emit(f"[!] winget devolvió código {res.returncode}. Probá instalarlo manualmente.")
+        return False
+    except subprocess.TimeoutExpired:
+        emit("[X] Tiempo de espera agotado al instalar Java con winget.")
         return False
     except FileNotFoundError:
         emit("[X] No se encontró 'winget' en el sistema.")

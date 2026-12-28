@@ -1,12 +1,20 @@
+import json
 import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent
+PLAYIT_PATH = BASE_DIR / "playit.exe"
+RUNTIME_PATH = BASE_DIR / "estado_runtime.json"
+
 # Patrones estándar de logs de Minecraft (Vanilla, Paper, Fabric)
-REGEX_JOIN = re.compile(r"INFO\]: ([\.\w]+) joined the game")
-REGEX_LEFT = re.compile(r"INFO\]: ([\.\w]+) left the game")
+# Patrones compatibles con Vanilla, Paper (<26 y 26.x+) y Fabric
+REGEX_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+REGEX_JOIN = re.compile(r"INFO\]:\s*(?:System chat:\s*)?([\.\w]+)\s+joined the game\s*$", re.IGNORECASE)
+REGEX_LEFT = re.compile(r"INFO\]:\s*(?:System chat:\s*)?([\.\w]+)\s+left the game\s*$", re.IGNORECASE)
 MAX_REINTENTOS_CRASH = 3
 
 
@@ -31,6 +39,7 @@ class ServerRunner:
     def __init__(self, on_log, on_state_change, on_players_change=None):
         self._lock = threading.Lock()
         self.proceso: subprocess.Popen | None = None
+        self._playit_proc: subprocess.Popen | None = None
         self.carpeta_actual: Path | None = None
         self.reiniciar_pendiente = False
         self._stop_solicitado = False
@@ -39,6 +48,19 @@ class ServerRunner:
         self.on_log = on_log
         self.on_state_change = on_state_change
         self.on_players_change = on_players_change
+
+    def _escribir_estado_runtime(self, servidor: str | None, estado: str, pid: int | None = None):
+        tmp_path = RUNTIME_PATH.with_suffix(".tmp")
+        try:
+            payload = {"servidor": servidor, "estado": estado, "pid": pid}
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, RUNTIME_PATH)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _notificar_jugadores(self, snapshot: list[str] | None = None):
         if self.on_players_change:
@@ -60,9 +82,14 @@ class ServerRunner:
         if "playit.exe" not in contenido.lower():
             return
 
-        ruta_playit = Path("playit.exe").resolve()
+        ruta_playit = PLAYIT_PATH.resolve()
         if not ruta_playit.exists():
             self.on_log(f"[!] No se encontró playit.exe en {ruta_playit.parent}")
+            return
+
+        with self._lock:
+            p_playit = self._playit_proc
+        if p_playit is not None and p_playit.poll() is None:
             return
 
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -75,7 +102,14 @@ class ServerRunner:
         )
         if "playit.exe" not in check.stdout.lower():
             self.on_log("[+] Iniciando túnel playit.gg...")
-            subprocess.Popen(f'start "Playit Tunnel" "{ruta_playit}"', shell=True)
+            playit_flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
+            p = subprocess.Popen(
+                [str(ruta_playit)],
+                cwd=str(ruta_playit.parent),
+                creationflags=playit_flags,
+            )
+            with self._lock:
+                self._playit_proc = p
 
     def iniciar(self, carpeta_sv: Path, es_auto_reinicio: bool = False):
         if self.esta_corriendo():
@@ -113,11 +147,13 @@ class ServerRunner:
             )
             with self._lock:
                 self.proceso = proc
+            self._escribir_estado_runtime(carpeta_sv.name, "starting", proc.pid)
             self.on_state_change("starting")
             self.on_log(f"[+] Servidor '{carpeta_sv.name}' iniciándose...")
             threading.Thread(target=self._leer_salida, args=(proc,), daemon=True).start()
         except Exception as e:
             self.on_log(f"[X] Error al iniciar: {e}")
+            self._escribir_estado_runtime(None, "off")
             self.on_state_change("off")
 
     def _leer_salida(self, proc: subprocess.Popen):
@@ -133,15 +169,18 @@ class ServerRunner:
             if proc.stdout:
                 for linea in proc.stdout:
                     texto = linea.rstrip()
+                    texto_limpio = REGEX_ANSI.sub("", texto)
                     self.on_log(texto)
 
-                    if not online_emitido and "Done (" in texto:
+                    if not online_emitido and "Done (" in texto_limpio:
                         online_emitido = True
                         with self._lock:
                             self._reintentos_crash = 0
+                            sv_actual = self.carpeta_actual.name if self.carpeta_actual else None
+                        self._escribir_estado_runtime(sv_actual, "online", proc.pid)
                         self.on_state_change("online")
 
-                    m_join = REGEX_JOIN.search(texto)
+                    m_join = REGEX_JOIN.search(texto_limpio)
                     if m_join:
                         with self._lock:
                             self.jugadores_online.add(m_join.group(1))
@@ -149,7 +188,7 @@ class ServerRunner:
                         self._notificar_jugadores(snapshot)
                         continue
 
-                    m_left = REGEX_LEFT.search(texto)
+                    m_left = REGEX_LEFT.search(texto_limpio)
                     if m_left:
                         with self._lock:
                             self.jugadores_online.discard(m_left.group(1))
@@ -188,13 +227,28 @@ class ServerRunner:
             self._notificar_jugadores([])
             self.on_log("[■] El servidor se ha detenido.")
 
+            if not debe_reiniciar:
+                self._cerrar_playit()
+
             if debe_reiniciar and carpeta_reinicio:
                 if es_crash:
                     self.on_log(
                         f"[!] El servidor se cerró inesperadamente (código {returncode}). "
-                        f"Auto-reinicio ({intento_crash}/{MAX_REINTENTOS_CRASH})..."
+                        f"Auto-reinicio ({intento_crash}/{MAX_REINTENTOS_CRASH}) en 2s..."
                     )
-                    self.iniciar(carpeta_reinicio, es_auto_reinicio=True)
+                    cancelado = False
+                    for _ in range(10):
+                        time.sleep(0.2)
+                        with self._lock:
+                            if self._stop_solicitado:
+                                cancelado = True
+                                break
+                    if cancelado:
+                        self._cerrar_playit()
+                        self._escribir_estado_runtime(None, "off")
+                        self.on_state_change("off")
+                    else:
+                        self.iniciar(carpeta_reinicio, es_auto_reinicio=True)
                 else:
                     self.on_log("[↻] Reiniciando servidor...")
                     self.iniciar(carpeta_reinicio)
@@ -204,6 +258,7 @@ class ServerRunner:
                         f"[X] Se alcanzó el límite de auto-reinicios ({MAX_REINTENTOS_CRASH}). "
                         "El servidor permanece apagado."
                     )
+                self._escribir_estado_runtime(None, "off")
                 self.on_state_change("off")
 
     def enviar_comando(self, comando: str):
@@ -223,28 +278,32 @@ class ServerRunner:
             self.on_log(f"[X] Error al enviar comando: {e}")
 
     def _cerrar_playit(self):
-        if os.name == "nt":
+        with self._lock:
+            p_playit = self._playit_proc
+            self._playit_proc = None
+        if p_playit is None or p_playit.poll() is not None:
+            return
+        try:
+            p_playit.terminate()
+            p_playit.wait(timeout=3)
+        except subprocess.TimeoutExpired:
             try:
-                subprocess.run(
-                    ["taskkill", "/F", "/IM", "playit.exe"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
+                p_playit.kill()
+                p_playit.wait(timeout=2)
             except Exception:
                 pass
+        except Exception:
+            pass
 
     def detener(self):
-        if not self.esta_corriendo():
-            self.on_log("[!] El servidor ya está apagado.")
-            self._cerrar_playit()
-            return
         with self._lock:
             self.reiniciar_pendiente = False
             self._stop_solicitado = True
+        if not self.esta_corriendo():
+            self.on_log("[!] El servidor ya está apagado.")
+            return
         self.on_log("[+] Enviando 'stop' para cerrar de forma segura...")
         self.enviar_comando("stop")
-        self._cerrar_playit()
 
     def forzar_cierre(self):
         with self._lock:
@@ -253,6 +312,7 @@ class ServerRunner:
             proc = self.proceso
         if proc is None or proc.poll() is not None:
             self._cerrar_playit()
+            self._escribir_estado_runtime(None, "off")
             return
         self.on_log("[!] El servidor no respondió a 'stop'. Forzando cierre...")
         try:
@@ -267,6 +327,7 @@ class ServerRunner:
         except Exception as e:
             self.on_log(f"[X] Error al cerrar proceso: {e}")
         self._cerrar_playit()
+        self._escribir_estado_runtime(None, "off")
 
     def reiniciar(self):
         if not self.esta_corriendo():

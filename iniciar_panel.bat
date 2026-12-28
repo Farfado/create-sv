@@ -35,7 +35,7 @@ echo [+] Verificando dependencias...
 if exist "requirements.txt" (
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt --quiet
 ) else (
-    ".venv\Scripts\python.exe" -m pip install customtkinter requests --quiet
+    ".venv\Scripts\python.exe" -m pip install customtkinter requests discord.py --quiet
 )
 
 if %errorlevel% neq 0 (
