@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 import customtkinter as ctk
 from tkinter import TclError, messagebox, filedialog
+from discord_bot import DiscordBotController, cargar_config
 
 from apis import (
     descargar_paper,
@@ -32,7 +33,6 @@ BASE_DIR = Path(__file__).resolve().parent
 SERVERS_DIR = BASE_DIR / "servers"
 PLAYIT_PATH = BASE_DIR / "playit.exe"
 BACKUPS_DIR = BASE_DIR / "backups"
-BOT_RUNTIME_PATH = BASE_DIR / "bot_runtime.json"
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme(str(BASE_DIR / "theme.json"))
@@ -43,7 +43,6 @@ class MCServerGUI(ctk.CTk):
         self.title("MC Server Creator")
         self.geometry("1040x680")
         self.minsize(980, 640)
-        self.bot_proc = None
         self._bot_cerrando_manual = False
         self._cerrando = False
         self._backup_en_curso = False
@@ -64,7 +63,7 @@ class MCServerGUI(ctk.CTk):
             on_state_change=lambda estado: self._safe_after(lambda e=estado: self._actualizar_estado_sv(e)),
             on_players_change=lambda lista: self._safe_after(lambda l=lista: self._renderizar_jugadores(l)),
         )
-        self.runner._escribir_estado_runtime(None, "off")
+        self.bot_controller = DiscordBotController(self.runner, on_log=self.log_consola)
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=16, pady=(12, 4))
@@ -144,12 +143,12 @@ class MCServerGUI(ctk.CTk):
                 "Si salís sin detenerlo, el proceso de Java quedará corriendo en segundo plano.\n¿Salir igualmente?",
             ):
                 return
-        if self.bot_proc and self.bot_proc.poll() is None:
+        if self.bot_controller._running:
             self._cerrando = True
             self.btn_discord_bot.configure(state="disabled", text="Cerrando bot...")
 
             def _cerrar_bot_y_salir():
-                self._cerrar_bot_bloqueante()
+                self.bot_controller.stop()
                 self._safe_after(self.destroy)
 
             threading.Thread(target=_cerrar_bot_y_salir, daemon=True).start()
@@ -1332,15 +1331,10 @@ class MCServerGUI(ctk.CTk):
         self._actualizar_info_sv()
 
     def _servidor_activo_en_bot(self, nombre: str) -> bool:
-        if not self.bot_proc or self.bot_proc.poll() is not None:
+        if not self.bot_controller._running:
             return False
-        if not BOT_RUNTIME_PATH.exists():
-            return False
-        try:
-            datos = json.loads(BOT_RUNTIME_PATH.read_text(encoding="utf-8"))
-            return nombre in (datos.get("activos") or [])
-        except Exception:
-            return False
+        # El bot ahora usa el mismo runner; si hay servidor corriendo, es el activo
+        return self.runner.esta_corriendo() and self.runner.carpeta_actual and self.runner.carpeta_actual.name == nombre
 
     def _lanzar_sv(self):
         nombre = self.combo_servers.get()
@@ -2170,34 +2164,10 @@ class MCServerGUI(ctk.CTk):
             command=_eliminar,
         ).pack(fill="x", padx=12, pady=12)
     def _cerrar_bot_bloqueante(self):
-        proc = self.bot_proc
-        if not proc or proc.poll() is not None:
-            self.bot_proc = None
-            return
-        self._bot_cerrando_manual = True
-        try:
-            if proc.stdin:
-                proc.stdin.write("SHUTDOWN\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        self.bot_proc = None
+        if self.bot_controller._running:
+            self._bot_cerrando_manual = True
+            self.bot_controller.stop()
 
-    def _vigilar_bot(self, proc: subprocess.Popen):
         ultimas_lineas = []
         try:
             if proc.stdout:
@@ -2222,8 +2192,7 @@ class MCServerGUI(ctk.CTk):
         def _al_finalizar():
             manual = self._bot_cerrando_manual
             self._bot_cerrando_manual = False
-            if self.bot_proc is proc:
-                self.bot_proc = None
+            # self.bot_controller ya está inicializado en __init__; no es necesario reasignarlo
             self.btn_discord_bot.configure(state="normal", text="Bot Discord: OFF", fg_color="#3a3f4b")
             if not manual and rc not in (0, None):
                 detalle = "\n".join(ultimas_lineas) or f"Código de salida: {rc}"
@@ -2232,30 +2201,24 @@ class MCServerGUI(ctk.CTk):
         self._safe_after(_al_finalizar)
 
     def _toggle_discord_bot(self):
-        if self.bot_proc and self.bot_proc.poll() is None:
-            self.btn_discord_bot.configure(state="disabled", text="Cerrando bot...")
-            threading.Thread(target=self._cerrar_bot_bloqueante, daemon=True).start()
-        else:
-            self._bot_cerrando_manual = False
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "discord_bot.py")
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            try:
-                proc = subprocess.Popen(
-                    [sys.executable, script],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=flags,
-                )
-            except Exception as e:
-                messagebox.showerror("Error al iniciar bot", str(e))
-                return
-            self.bot_proc = proc
-            self.btn_discord_bot.configure(text="Bot Discord: ON", fg_color="#2e7d32")
-            threading.Thread(target=self._vigilar_bot, args=(proc,), daemon=True).start()
+        if self.bot_controller._running:
+            self.bot_controller.stop()
+            self.btn_discord_bot.configure(text="Bot Discord: OFF", fg_color="#3a3f4b")
+            return
+        # Cargar config para obtener token y allowed_users
+        from discord_bot import cargar_config
+        cfg = cargar_config()
+        token = str(cfg.get("token", "")).strip()
+        allowed_users = []
+        for uid in cfg.get("allowed_users", []):
+            try: allowed_users.append(int(uid))
+            except (TypeError, ValueError): pass
+        if not token:
+            from tkinter import messagebox
+            messagebox.showerror("Falta el token", "No hay token en bot_config.json (o variable DISCORD_BOT_TOKEN).")
+            return
+        self.bot_controller.start(token, allowed_users)
+        self.btn_discord_bot.configure(text="Bot Discord: ON", fg_color="#5865F2")
 
     def _actualizar_aviso_crossplay(self):
         if not self.var_crossplay.get():
